@@ -1,0 +1,163 @@
+# ==============================================================================
+# BetterMic .gitignore (Cross-Platform: Linux, macOS, Windows)
+# Covers C/C++, Python, ALSA/OpenCV/DSP media, ML models, and common IDEs.
+# ==============================================================================
+
+# --- Project Binaries & Build Outputs (C/C++) ---
+audio_core
+*.o
+*.obj
+*.lo
+*.la
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.out
+*.app
+*.d
+*.gch
+*.pch
+*.pdb
+*.ilk
+*.exp
+*.suo
+*.user
+build/
+out/
+dist/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile.cmake
+compile_commands.json
+.cache/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+.venv/
+venv/
+ENV/
+env/
+.envrc
+*.egg-info/
+*.egg
+.installed.cfg
+pip-wheel-metadata/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+
+# --- Audio, Video & Benchmark Recordings (Large Binary Data) ---
+# Note: Copy recordings/ directly (scp/rsync) if migrating via git clone.
+recordings/
+eval_outputs/
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.aac
+*.m4a
+*.pcm
+*.raw
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.mjpg
+*.mjpeg
+*.h264
+*.h265
+
+# --- ML Model Weights & Cached Arrays ---
+*.onnx
+*.tflite
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.weights
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+
+# --- Logs, Temp Files & Local Secrets ---
+*.log
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+tmp/
+temp/
+.env
+.env.*
+!.env.example
+
+# --- OS-Specific Files ---
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+*.stackdump
+
+# Linux
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+.nfs*
+
+# --- Editors & IDEs ---
+.vscode/
+*.code-workspace
+.idea/
+*.iml
+*.ipr
+*.iws
+*.sublime-project
+*.sublime-workspace
+.project
+.cproject
+.settings/
+*.swp
+*.swo
+*.swn
+.\#*
+\#*#
+tags
+TAGS
+cscope.*
