@@ -20,9 +20,11 @@ import wave
 
 import numpy as np
 
+from devices import require_dual_audio, require_dual_video
+
 FS = 32000
-AUDIO_DEVS = [("cam1", "hw:1,0"), ("cam2", "hw:2,0")]
-VIDEO_DEVS = [("cam1", "/dev/video0"), ("cam2", "/dev/video2")]
+AUDIO_DEVS = []
+VIDEO_DEVS = []
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -128,19 +130,31 @@ def capture_snapshots(out_dir):
 
 
 def main():
+    global AUDIO_DEVS, VIDEO_DEVS
     parser = argparse.ArgumentParser(description="Record dual-C925e audio bench clip.")
     parser.add_argument("--duration", type=int, default=20, help="Recording length in seconds (default: 20)")
     parser.add_argument("--label", type=str, default="tv_show", help="Short label for folder name")
     parser.add_argument("--note", type=str, default="", help="Optional scene note stored in meta.json")
     parser.add_argument("--snap", action="store_true", help="Also save one 640x360 JPEG snapshot per camera")
+    parser.add_argument("--cam1", type=str, default="auto", help="Override cam1 ALSA device (default: auto)")
+    parser.add_argument("--cam2", type=str, default="auto", help="Override cam2 ALSA device (default: auto)")
     args = parser.parse_args()
+
+    auto_audio = require_dual_audio(prefix="cam") if ("auto" in (args.cam1, args.cam2)) else []
+    AUDIO_DEVS = [
+        ("cam1", auto_audio[0][1] if args.cam1 == "auto" else args.cam1),
+        ("cam2", auto_audio[1][1] if args.cam2 == "auto" else args.cam2),
+    ]
+    if args.snap:
+        VIDEO_DEVS = require_dual_video(prefix="cam")
 
     safe_label = re.sub(r"[^a-zA-Z0-9_-]+", "_", args.label).strip("_") or "clip"
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = os.path.join(BASE_DIR, "recordings", f"{stamp}_{safe_label}")
     os.makedirs(out_dir, exist_ok=True)
 
-    print(f"Recording {args.duration}s @ {FS} Hz stereo from both C925e webcams -> {out_dir}")
+    print(f"Using audio devices: {AUDIO_DEVS}")
+    print(f"Recording {args.duration}s @ {FS} Hz stereo from both webcams -> {out_dir}")
     res = capture_audio(args.duration, fs=FS)
 
     meta = {

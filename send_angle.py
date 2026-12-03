@@ -19,7 +19,7 @@ if __name__ == "__main__":
         print("Examples:")
         print("  send_angle.py DEG -20          # both cams to -20 deg")
         print("  send_angle.py DEG -15 25       # cam1=-15 deg, cam2=+25 deg")
-        print("  send_angle.py MODE b6          # switch algorithm live (bypass|b2a|b6)")
+        print("  send_angle.py MODE bloch       # switch mode (srp|bloch|bloch_sep|b2a|b6|bypass)")
         print("  send_angle.py STATUS           # print live telemetry")
         sys.exit(1)
     print(send_cmd(" ".join(sys.argv[1:])))

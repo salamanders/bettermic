@@ -24,10 +24,27 @@ import cv2
 import numpy as np
 from scipy import signal
 
+from devices import detect_playback_device, detect_webcams
+
 
 SAMPLE_RATE = 32000
-AUDIO_DEVS = [("Cam1 (card 1)", "hw:1,0"), ("Cam2 (card 2)", "hw:2,0")]
-VIDEO_DEVS = [("Cam1 (/dev/video0)", "/dev/video0"), ("Cam2 (/dev/video2)", "/dev/video2")]
+AUDIO_DEVS = []
+VIDEO_DEVS = []
+PLAYBACK_DEV = "default"
+PLAYBACK_LABEL = "Playback"
+
+
+def init_devices():
+    global AUDIO_DEVS, VIDEO_DEVS, PLAYBACK_DEV, PLAYBACK_LABEL
+    cams = detect_webcams()
+    if len(cams) < 2:
+        raise RuntimeError(f"Expected 2 capture webcams, found {len(cams)}.")
+    AUDIO_DEVS = [(f"Cam{i+1} ({c.audio})", c.audio) for i, c in enumerate(cams[:2])]
+    VIDEO_DEVS = [(f"Cam{i+1} ({c.video})", c.video) for i, c in enumerate(cams[:2]) if c.video]
+    PLAYBACK_DEV, PLAYBACK_LABEL = detect_playback_device()
+    print(f"Auto-detected audio: {AUDIO_DEVS}")
+    print(f"Auto-detected video: {VIDEO_DEVS}")
+    print(f"Auto-detected playback: {PLAYBACK_LABEL}")
 
 
 def read_cpu_stat():
@@ -43,7 +60,7 @@ def read_dwc_irqs():
     total = 0
     with open("/proc/interrupts", "r") as f:
         for line in f:
-            if "dwc_otg" in line:
+            if "dwc_otg" in line or "xhci" in line:
                 parts = line.split()
                 for p in parts[1:5]:
                     if p.isdigit():
@@ -356,8 +373,8 @@ def run_stress_config(width, height, fps, duration_s=12):
         aud_stats[label] = {"rc": proc.returncode, "xruns": xruns, "err": txt.strip()}
 
     def audio_play_worker():
-        # Stream silence to onboard 3.5mm jack (card 0)
-        cmd = ["aplay", "-D", "plughw:0,0", "-f", "S16_LE", "-r", str(SAMPLE_RATE),
+        # Stream silence to auto-detected non-USB playback output
+        cmd = ["aplay", "-D", PLAYBACK_DEV, "-f", "S16_LE", "-r", str(SAMPLE_RATE),
                "-c", "2", "-t", "raw"]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         chunk = bytes(SAMPLE_RATE // 10 * 4)  # 100 ms of stereo 16-bit zeros
@@ -377,7 +394,7 @@ def run_stress_config(width, height, fps, duration_s=12):
         proc.wait(timeout=5)
         txt = err.decode("utf-8", errors="replace")
         xruns = len(re.findall(r"overrun|underrun|xrun", txt, re.IGNORECASE))
-        aud_stats["3.5mm Playback (card 0)"] = {"rc": proc.returncode, "xruns": xruns, "err": txt.strip()}
+        aud_stats[PLAYBACK_LABEL] = {"rc": proc.returncode, "xruns": xruns, "err": txt.strip()}
 
     idle0, total0 = read_cpu_stat()
     irq0 = read_dwc_irqs()
@@ -409,12 +426,12 @@ def run_stress_config(width, height, fps, duration_s=12):
         else:
             print(f"  [VID {l}] {s['actual']} | got {s['frames']} frames ({s['meas_fps']:.2f} fps), "
                   f"fails={s['fails']} | dt p50={s['dt_p50_ms']:.1f}ms p95={s['dt_p95_ms']:.1f}ms max={s['dt_max_ms']:.1f}ms")
-    for l in [AUDIO_DEVS[0][0], AUDIO_DEVS[1][0], "3.5mm Playback (card 0)"]:
+    for l in [AUDIO_DEVS[0][0], AUDIO_DEVS[1][0], PLAYBACK_LABEL]:
         s = aud_stats.get(l, {})
         print(f"  [AUD {l}] rc={s.get('rc')} xruns={s.get('xruns')}")
         if s.get("rc", 0) != 0 or s.get("xruns", 0) > 0:
             print(f"     stderr: {s.get('err')}")
-    print(f"  [SYS] Total CPU (all 4 cores): {cpu_pct:.1f}% | dwc_otg IRQ rate: {irq_rate:.0f}/s")
+    print(f"  [SYS] Total CPU (all 4 cores): {cpu_pct:.1f}% | USB IRQ rate: {irq_rate:.0f}/s")
 
 
 def test_3_usb_stress():
@@ -443,7 +460,10 @@ def test_4_v4l2_and_crop():
     print("\n" + "=" * 72)
     print("TEST 4: V4L2 MANUAL CONTROLS, EXPOSURE LAG & 640x480 vs 640x360 CROP CHECK")
     print("=" * 72)
-    dev = "/dev/video0"
+    if not VIDEO_DEVS:
+        print("  No V4L2 video device detected; skipping.")
+        return
+    dev = VIDEO_DEVS[0][1]
 
     # Check menu labels for auto_exposure
     menu = subprocess.run(["v4l2-ctl", "-d", dev, "--list-ctrls-menus"], capture_output=True, text=True)
@@ -523,10 +543,11 @@ def test_4_v4l2_and_crop():
     finally:
         # Restore defaults cleanly
         v4l2_set(dev, auto_exposure=3, focus_automatic_continuous=1, white_balance_automatic=1)
-        print("  Restored /dev/video0 controls to auto defaults.")
+        print(f"  Restored {dev} controls to auto defaults.")
 
 
 if __name__ == "__main__":
+    init_devices()
     test_1_and_2_audio()
     test_3_usb_stress()
     test_4_v4l2_and_crop()

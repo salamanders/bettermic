@@ -5,6 +5,7 @@
 
 # --- Project Binaries & Build Outputs (C/C++) ---
 audio_core
+record_session
 *.o
 *.obj
 *.lo
@@ -75,6 +76,7 @@ eval_outputs/
 *.m4a
 *.pcm
 *.raw
+*.yuyv
 *.mp4
 *.mkv
 *.avi
@@ -86,6 +88,8 @@ eval_outputs/
 *.h265
 
 # --- ML Model Weights & Cached Arrays ---
+models/
+pretrained_models/
 *.onnx
 *.tflite
 *.pt

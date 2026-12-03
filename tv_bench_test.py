@@ -17,13 +17,15 @@ import time
 import numpy as np
 from scipy import signal
 
+from devices import require_dual_audio
+
 FS = 32000
 C_SOUND = 343.0
 D_NOMINAL = 0.08   # Nominal C925e internal mic spacing (8 cm)
 B_ARMS = 0.75      # Approximate arms-reach spacing between webcams (75 cm)
 NFFT = 512         # 16 ms window at 32 kHz
 HOP = 256          # 8 ms hop
-AUDIO_DEVS = [("Cam1", "hw:1,0"), ("Cam2", "hw:2,0")]
+AUDIO_DEVS = []
 
 
 def record_dual(duration_s=15):
@@ -205,9 +207,12 @@ def ipd_soft_mask(Z2, d2, freqs, sigma_rad=0.45, floor=0.08):
 
 
 def main():
+    global AUDIO_DEVS
+    AUDIO_DEVS = require_dual_audio(prefix="Cam")
     print("=" * 74)
     print("TV BENCH DIRECTIONALITY TEST (ARMS-REACH DUAL C925e)")
     print("=" * 74)
+    print(f"Auto-detected audio: {AUDIO_DEVS}")
     dur = 15
     print(f"Recording {dur}s simultaneous 32 kHz stereo from both C925e webcams...")
     res = record_dual(dur)
