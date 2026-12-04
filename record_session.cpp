@@ -1,11 +1,11 @@
-// Synchronized raw 4-channel audio + low-res YUYV video recorder for BetterMic.
+// Synchronized raw 4-channel audio + low-overhead video recorder for BetterMic.
 //
 // Captures:
 //   - cam1.wav, cam2.wav: untouched 32 kHz S16_LE stereo PCM via ALSA hw:X,Y
 //   - cam1_audio_ts.csv, cam2_audio_ts.csv: ALSA monotonic DMA timestamps (sample_idx, t_mono_s)
-//   - cam1_video.yuyv, cam2_video.yuyv: raw 160x90 YUYV frames @ 5 fps via V4L2 MMAP
-//   - cam1_video_ts.csv, cam2_video_ts.csv: V4L2 monotonic frame timestamps (frame_idx, t_mono_s, seq, err_flag)
-//   - meta.json: hardware IDs, serials, gains, RMS/peak dBFS, Xruns, measured STO (ms) and SRO (ppm)
+//   - cam1_video.mjpg / cam1_video.yuyv (and cam2_*): raw V4L2 MMAP frames (e.g. 640x360 MJPG @ 10 fps or 160x90 YUYV @ 5 fps)
+//   - cam1_video_ts.csv, cam2_video_ts.csv: V4L2 monotonic frame timestamps (+ byte_offset,byte_size for MJPG)
+//   - meta.json: hardware IDs, serials, gains, RMS/peak dBFS, Xruns, measured STO (ms), SRO (ppm), and guided cues
 
 #include <alsa/asoundlib.h>
 #include <fcntl.h>
@@ -217,7 +217,7 @@ void configure_camera_controls(const std::string& vdev, int exposure, int gain, 
            << " -c backlight_compensation=0";
         run_cmd_quiet(s1.str());
         s2 << "v4l2-ctl -d " << vdev
-           << " -c focus_absolute=0 -c exposure_time_absolute=" << exposure
+           << " -c focus_absolute=0 -c zoom_absolute=100 -c exposure_time_absolute=" << exposure
            << " -c gain=" << gain;
         run_cmd_quiet(s2.str());
     } else {
@@ -225,7 +225,7 @@ void configure_camera_controls(const std::string& vdev, int exposure, int gain, 
         s1 << "v4l2-ctl -d " << vdev
            << " -c focus_automatic_continuous=0 -c exposure_dynamic_framerate=0 -c auto_exposure=3";
         run_cmd_quiet(s1.str());
-        s2 << "v4l2-ctl -d " << vdev << " -c focus_absolute=0";
+        s2 << "v4l2-ctl -d " << vdev << " -c focus_absolute=0 -c zoom_absolute=100";
         run_cmd_quiet(s2.str());
     }
 }
@@ -479,8 +479,10 @@ void audio_worker(const PairedWebcam& cam,
 struct VideoStats {
     uint64_t frames_saved = 0;
     uint64_t error_frames = 0;
+    uint64_t total_bytes = 0;
     int width = 0;
     int height = 0;
+    std::string actual_format;
     double meas_fps = 0.0;
     double first_ts_mono_s = 0.0;
     double max_luma_mean = 0.0;
@@ -499,6 +501,7 @@ int xioctl(int fd, unsigned long request, void* arg) {
 void video_worker(const PairedWebcam& cam,
                   const std::filesystem::path& out_dir,
                   int req_w, int req_h, int req_fps,
+                  bool req_mjpg,
                   std::atomic<int>& ready_count,
                   const std::atomic<bool>& start_gate,
                   VideoStats& stats) {
@@ -519,7 +522,7 @@ void video_worker(const PairedWebcam& cam,
     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     fmt.fmt.pix.width = static_cast<uint32_t>(req_w);
     fmt.fmt.pix.height = static_cast<uint32_t>(req_h);
-    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+    fmt.fmt.pix.pixelformat = req_mjpg ? V4L2_PIX_FMT_MJPEG : V4L2_PIX_FMT_YUYV;
     fmt.fmt.pix.field = V4L2_FIELD_NONE;
     if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
         std::cerr << "[" << cam.name << "] VIDIOC_S_FMT failed\n";
@@ -529,7 +532,9 @@ void video_worker(const PairedWebcam& cam,
     }
     stats.width = static_cast<int>(fmt.fmt.pix.width);
     stats.height = static_cast<int>(fmt.fmt.pix.height);
-    size_t expected_bytes = static_cast<size_t>(stats.width) * static_cast<size_t>(stats.height) * 2;
+    bool is_mjpg = (fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_MJPEG);
+    stats.actual_format = is_mjpg ? "MJPG" : "YUYV";
+    size_t expected_yuyv_bytes = static_cast<size_t>(stats.width) * static_cast<size_t>(stats.height) * 2;
 
     v4l2_streamparm parm{};
     parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -538,7 +543,7 @@ void video_worker(const PairedWebcam& cam,
     xioctl(fd, VIDIOC_S_PARM, &parm);
 
     v4l2_requestbuffers req{};
-    req.count = 3;
+    req.count = 4;
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     req.memory = V4L2_MEMORY_MMAP;
     if (xioctl(fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
@@ -565,9 +570,14 @@ void video_worker(const PairedWebcam& cam,
         xioctl(fd, VIDIOC_QBUF, &b);
     }
 
-    std::ofstream raw_out(out_dir / (cam.name + "_video.yuyv"), std::ios::binary);
+    std::string ext = is_mjpg ? "_video.mjpg" : "_video.yuyv";
+    std::ofstream raw_out(out_dir / (cam.name + ext), std::ios::binary);
     std::ofstream ts_csv(out_dir / (cam.name + "_video_ts.csv"));
-    ts_csv << "frame_idx,t_mono_s,v4l2_seq,err_flag,mean_y,max_y\n";
+    if (is_mjpg) {
+        ts_csv << "frame_idx,t_mono_s,v4l2_seq,err_flag,byte_offset,byte_size\n";
+    } else {
+        ts_csv << "frame_idx,t_mono_s,v4l2_seq,err_flag,mean_y,max_y\n";
+    }
     ts_csv << std::fixed << std::setprecision(9);
 
     ready_count.fetch_add(1);
@@ -581,6 +591,7 @@ void video_worker(const PairedWebcam& cam,
     double first_ts = 0.0, last_ts = 0.0;
     double sum_mean_y = 0.0;
     uint8_t global_max_y = 0;
+    uint64_t byte_offset = 0;
 
     while (g_running.load()) {
         pollfd pfd{fd, POLLIN, 0};
@@ -592,16 +603,37 @@ void video_worker(const PairedWebcam& cam,
         b.memory = V4L2_MEMORY_MMAP;
         if (xioctl(fd, VIDIOC_DQBUF, &b) < 0) continue;
 
-        bool is_err = (b.flags & V4L2_BUF_FLAG_ERROR) != 0 || b.bytesused < expected_bytes;
+        const uint8_t* p = static_cast<const uint8_t*>(bufs[b.index].ptr);
+        bool is_err = (b.flags & V4L2_BUF_FLAG_ERROR) != 0;
+        if (is_mjpg) {
+            if (b.bytesused < 128 || p[0] != 0xFF || p[1] != 0xD8) {
+                is_err = true;
+            }
+        } else {
+            if (b.bytesused < expected_yuyv_bytes) {
+                is_err = true;
+            }
+        }
+
         double ts = static_cast<double>(b.timestamp.tv_sec) +
                     static_cast<double>(b.timestamp.tv_usec) * 1e-6;
         if (ts <= 0.0) ts = now_monotonic_s();
 
         if (is_err) {
             stats.error_frames++;
+        } else if (is_mjpg) {
+            size_t nbytes = static_cast<size_t>(b.bytesused);
+            raw_out.write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(nbytes));
+            ts_csv << stats.frames_saved << "," << ts << "," << b.sequence << ",0,"
+                   << byte_offset << "," << nbytes << "\n";
+            byte_offset += nbytes;
+            stats.total_bytes += nbytes;
+            if (stats.frames_saved == 0) first_ts = ts;
+            last_ts = ts;
+            stats.frames_saved++;
         } else {
-            const uint8_t* p = static_cast<const uint8_t*>(bufs[b.index].ptr);
-            raw_out.write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(expected_bytes));
+            raw_out.write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(expected_yuyv_bytes));
+            stats.total_bytes += expected_yuyv_bytes;
 
             uint64_t sum_y = 0;
             uint8_t frame_max_y = 0;
@@ -635,12 +667,46 @@ void video_worker(const PairedWebcam& cam,
     stats.first_ts_mono_s = first_ts;
     stats.max_pixel_y = global_max_y;
     if (stats.frames_saved > 0) {
-        stats.max_luma_mean = sum_mean_y / static_cast<double>(stats.frames_saved);
+        if (!is_mjpg) {
+            stats.max_luma_mean = sum_mean_y / static_cast<double>(stats.frames_saved);
+        }
         stats.ok = true;
     }
     if (stats.frames_saved > 1 && last_ts > first_ts) {
         stats.meas_fps = static_cast<double>(stats.frames_saved - 1) / (last_ts - first_ts);
     }
+}
+
+struct CuePhase {
+    int start_s;
+    int end_s;
+    std::string id;
+    std::string split;
+    std::string title;
+    std::string detail;
+};
+
+std::vector<CuePhase> build_demo4m_cues() {
+    return {
+        {0,   8,   "quiet_bg",           "sync",  "QUIET ROOM (8 s)",
+         "Everyone stay still and silent (background noise floor + static camera frame)."},
+        {8,   15,  "start_claps",        "sync",  "START SYNC CLAPS (7 s)",
+         "Stand in center, give 2 SHARP CLAPS visible to BOTH cameras (syncs phone memos)."},
+        {15,  75,  "cal_walk",           "train", "CALIBRATION WALK (60 s)",
+         "ONE person walks slow figure-8 (left/right, near wall & closer) talking NONSTOP with bright light."},
+        {75,  100, "solo_a",             "train", "SPEAKER A SOLO (25 s)",
+         "Speaker A talks NONSTOP with bright light (12 s left, 13 s right). Speaker B stays silent."},
+        {100, 125, "solo_b",             "train", "SPEAKER B SOLO (25 s)",
+         "Speaker B talks NONSTOP with bright light (12 s left, 13 s right). Speaker A stays silent."},
+        {125, 165, "overlap_stationary", "test",  "BLIND OVERLAP: STATIONARY (40 s)",
+         "Both stand 1.5-2 m apart talking NONSTOP at equal volume. Switch light every 10 s."},
+        {165, 195, "overlap_close",      "test",  "BLIND OVERLAP: CLOSE TOGETHER (30 s)",
+         "Both stand 0.7-1 m apart talking NONSTOP at equal volume. Switch light every 10 s."},
+        {195, 235, "overlap_moving",     "test",  "BLIND OVERLAP: MOVING & CROSSING (40 s)",
+         "Both wander and cross paths talking NONSTOP at equal volume. Switch light every 10-15 s."},
+        {235, 245, "end_claps",          "sync",  "END SYNC CLAPS (10 s)",
+         "Stand in center, give 2 SHARP CLAPS visible to BOTH cameras, then quiet."}
+    };
 }
 
 std::string json_escape(const std::string& s) {
@@ -661,17 +727,58 @@ int main(int argc, char** argv) {
     int width = 160;
     int height = 90;
     int fps = 5;
+    bool use_mjpg = false;
+    bool use_cues = false;
+    bool preflight = false;
     int exposure = 80;      // Manual low exposure so flashlight stands out clearly without saturating room
     int cam_gain = 32;
     bool manual_exp = true;
     bool list_only = false;
     std::string label = "flashlight_walk";
     std::string note;
+    std::string custom_out_dir;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next_val = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
-        if (a == "--duration") duration_s = std::stoi(next_val());
+        if (a == "--preset") {
+            std::string p = to_lower_copy(next_val());
+            if (p == "demo4m") {
+                use_mjpg = true;
+                width = 640;
+                height = 360;
+                fps = 10;
+                duration_s = 245;
+                use_cues = true;
+                label = "demo4m";
+            } else {
+                std::cerr << "Unknown preset: " << p << " (supported: demo4m)\n";
+                return 1;
+            }
+        } else if (a == "--preflight") {
+            preflight = true;
+            use_mjpg = true;
+            width = 640;
+            height = 360;
+            fps = 10;
+            duration_s = 3;
+            countdown_s = 1;
+            use_cues = false;
+            custom_out_dir = "recordings/preflight_latest";
+            label = "preflight";
+        } else if (a == "--format") {
+            std::string f = to_lower_copy(next_val());
+            if (f == "mjpg" || f == "mjpeg") {
+                use_mjpg = true;
+            } else if (f == "yuyv") {
+                use_mjpg = false;
+            } else {
+                std::cerr << "Unknown format: " << f << " (supported: mjpg, yuyv)\n";
+                return 1;
+            }
+        } else if (a == "--cues") use_cues = true;
+        else if (a == "--no-cues") use_cues = false;
+        else if (a == "--duration") duration_s = std::stoi(next_val());
         else if (a == "--countdown") countdown_s = std::stoi(next_val());
         else if (a == "--mic-vol") mic_vol = std::stoi(next_val());
         else if (a == "--fps") fps = std::stoi(next_val());
@@ -682,15 +789,21 @@ int main(int argc, char** argv) {
         else if (a == "--auto-exposure") manual_exp = false;
         else if (a == "--label") label = next_val();
         else if (a == "--note") note = next_val();
+        else if (a == "--out-dir") custom_out_dir = next_val();
         else if (a == "--list-devices") list_only = true;
         else if (a == "--help" || a == "-h") {
             std::cout << "Usage: record_session [options]\n"
-                      << "  --duration 30        Recording length in seconds (default: 30)\n"
+                      << "  --preset demo4m      Guided 4-min take: 640x360 MJPG @ 10 fps, 245 s, silent cues\n"
+                      << "  --preflight          Quick 3 s test into recordings/preflight_latest (640x360 MJPG @ 10 fps)\n"
+                      << "  --format mjpg|yuyv   Video pixel format (default: yuyv; demo4m/preflight use mjpg)\n"
+                      << "  --cues / --no-cues   Print silent 4-min stage cues and save timeline in meta.json\n"
+                      << "  --duration 30        Recording length in seconds (default: 30; demo4m: 245)\n"
                       << "  --countdown 3        Countdown before capture starts (default: 3)\n"
                       << "  --label name         Folder suffix under recordings/ (default: flashlight_walk)\n"
+                      << "  --out-dir path       Explicit output folder (overrides recordings/<stamp>_<label>)\n"
                       << "  --note 'text'        Scene note saved in meta.json\n"
                       << "  --mic-vol 9          C925e ALSA Mic Capture Volume 0..15 (+20..+50 dB, default: 9 = +38 dB)\n"
-                      << "  --width 160 --height 90 --fps 5   YUYV video capture (default: 160x90 @ 5 fps)\n"
+                      << "  --width 160 --height 90 --fps 5   Video resolution and FPS\n"
                       << "  --exposure 80        Manual V4L2 exposure_time_absolute (default: 80)\n"
                       << "  --cam-gain 32        Manual V4L2 gain 0..255 (default: 32)\n"
                       << "  --auto-exposure      Leave V4L2 auto_exposure on instead of manual lock\n"
@@ -729,13 +842,21 @@ int main(int argc, char** argv) {
     }
     if (safe_label.empty()) safe_label = "session";
 
-    std::time_t t_now = std::time(nullptr);
-    std::tm tm_now{};
-    localtime_r(&t_now, &tm_now);
-    char stamp[32];
-    std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm_now);
-
-    std::filesystem::path out_dir = std::filesystem::path("recordings") / (std::string(stamp) + "_" + safe_label);
+    std::filesystem::path out_dir;
+    if (!custom_out_dir.empty()) {
+        out_dir = custom_out_dir;
+        if (preflight) {
+            std::error_code ec;
+            std::filesystem::remove_all(out_dir, ec);
+        }
+    } else {
+        std::time_t t_now = std::time(nullptr);
+        std::tm tm_now{};
+        localtime_r(&t_now, &tm_now);
+        char stamp[32];
+        std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm_now);
+        out_dir = std::filesystem::path("recordings") / (std::string(stamp) + "_" + safe_label);
+    }
     std::filesystem::create_directories(out_dir);
 
     std::cout << "Output folder: " << out_dir.string() << "\n";
@@ -748,10 +869,14 @@ int main(int argc, char** argv) {
     }
     std::cout << "Locked ALSA Mic Capture Volume=" << mic_vol
               << " (+" << (20 + 2 * mic_vol) << " dB) on both cameras | Video="
-              << width << "x" << height << " YUYV @ " << fps << " fps"
+              << width << "x" << height << " " << (use_mjpg ? "MJPG" : "YUYV") << " @ " << fps << " fps"
               << (manual_exp ? (" (manual exp=" + std::to_string(exposure) + ", gain=" + std::to_string(cam_gain) + ")")
                              : " (auto exposure)")
               << "\n";
+
+    if (use_cues) {
+        std::cout << "REMINDER: Start BOTH phone voice memo recordings BEFORE the countdown ends.\n";
+    }
 
     if (countdown_s > 0) {
         for (int s = countdown_s; s > 0 && g_running.load(); --s) {
@@ -769,9 +894,9 @@ int main(int argc, char** argv) {
                    std::ref(ready_count), std::cref(start_gate), std::ref(a_stats[0]));
     std::thread a2(audio_worker, std::cref(cams[1]), std::cref(out_dir),
                    std::ref(ready_count), std::cref(start_gate), std::ref(a_stats[1]));
-    std::thread v1(video_worker, std::cref(cams[0]), std::cref(out_dir), width, height, fps,
+    std::thread v1(video_worker, std::cref(cams[0]), std::cref(out_dir), width, height, fps, use_mjpg,
                    std::ref(ready_count), std::cref(start_gate), std::ref(v_stats[0]));
-    std::thread v2(video_worker, std::cref(cams[1]), std::cref(out_dir), width, height, fps,
+    std::thread v2(video_worker, std::cref(cams[1]), std::cref(out_dir), width, height, fps, use_mjpg,
                    std::ref(ready_count), std::cref(start_gate), std::ref(v_stats[1]));
 
     while (ready_count.load() < 4 && g_running.load()) {
@@ -780,15 +905,55 @@ int main(int argc, char** argv) {
 
     double t_gate = now_monotonic_s();
     start_gate.store(true, std::memory_order_release);
-    std::cout << "\n>>> RECORDING NOW (" << duration_s << " s) — WALK & TALK WITH FLASHLIGHT <<<\n" << std::flush;
+    if (preflight) {
+        std::cout << "\n>>> PREFLIGHT CAPTURE (" << duration_s << " s) — HOLD LIGHT & TALK NORMALLY <<<\n" << std::flush;
+    } else if (use_cues) {
+        std::cout << "\n>>> GUIDED RECORDING STARTED (" << duration_s << " s) — FOLLOW SILENT CUES BELOW <<<\n" << std::flush;
+    } else {
+        std::cout << "\n>>> RECORDING NOW (" << duration_s << " s) — WALK & TALK WITH FLASHLIGHT <<<\n" << std::flush;
+    }
 
-    auto t_end = std::chrono::steady_clock::now() + std::chrono::seconds(duration_s);
-    int last_printed_rem = -1;
+    std::vector<CuePhase> cues = use_cues ? build_demo4m_cues() : std::vector<CuePhase>{};
+    int cur_cue_idx = -1;
+    int warned_cue_idx = -1;
+
+    auto t_start = std::chrono::steady_clock::now();
+    auto t_end = t_start + std::chrono::seconds(duration_s);
+    int last_printed_sec = -1;
     while (g_running.load() && std::chrono::steady_clock::now() < t_end) {
-        auto rem = std::chrono::duration_cast<std::chrono::seconds>(t_end - std::chrono::steady_clock::now()).count();
-        if (rem != last_printed_rem && (rem % 5 == 0 || rem <= 3) && rem > 0) {
-            std::cout << "  " << rem << " s remaining...\n" << std::flush;
-            last_printed_rem = static_cast<int>(rem);
+        auto now = std::chrono::steady_clock::now();
+        int elapsed = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - t_start).count());
+        int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(t_end - now).count());
+
+        if (use_cues) {
+            for (size_t ci = 0; ci < cues.size(); ++ci) {
+                if (elapsed >= cues[ci].start_s && elapsed < cues[ci].end_s) {
+                    if (static_cast<int>(ci) != cur_cue_idx) {
+                        cur_cue_idx = static_cast<int>(ci);
+                        std::cout << "\n================================================================\n"
+                                  << "  [" << elapsed << " s / " << duration_s << " s]  " << cues[ci].title << "\n"
+                                  << "  >> " << cues[ci].detail << "\n"
+                                  << "================================================================\n"
+                                  << std::flush;
+                    }
+                    if (ci + 1 < cues.size() &&
+                        cues[ci + 1].start_s - elapsed <= 3 &&
+                        static_cast<int>(ci + 1) != warned_cue_idx) {
+                        warned_cue_idx = static_cast<int>(ci + 1);
+                        std::cout << "  ... next in 3 s: " << cues[ci + 1].title << "\n" << std::flush;
+                    }
+                    break;
+                }
+            }
+            if (elapsed != last_printed_sec && elapsed > 0 && elapsed % 10 == 0) {
+                std::cout << "  [t=" << elapsed << " s | " << rem << " s left]\n" << std::flush;
+                last_printed_sec = elapsed;
+            }
+        } else {
+            if (rem != last_printed_sec && (rem % 5 == 0 || rem <= 3) && rem > 0) {
+                std::cout << "  " << rem << " s remaining...\n" << std::flush;
+                last_printed_sec = rem;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
@@ -806,6 +971,11 @@ int main(int argc, char** argv) {
     double sto_ms = (a_stats[0].est_t0_mono_s - a_stats[1].est_t0_mono_s) * 1000.0;
     double rel_sro_ppm = a_stats[0].ppm_vs_monotonic - a_stats[1].ppm_vs_monotonic;
 
+    std::string actual_fmt = !v_stats[0].actual_format.empty() ? v_stats[0].actual_format
+                                                               : (use_mjpg ? "MJPG" : "YUYV");
+    int actual_w = (v_stats[0].width > 0) ? v_stats[0].width : width;
+    int actual_h = (v_stats[0].height > 0) ? v_stats[0].height : height;
+
     // Write meta.json
     std::ofstream meta(out_dir / "meta.json");
     meta << std::fixed << std::setprecision(6);
@@ -816,21 +986,39 @@ int main(int argc, char** argv) {
          << "  \"sample_rate_hz\": " << kSampleRate << ",\n"
          << "  \"mic_capture_volume_step\": " << mic_vol << ",\n"
          << "  \"mic_capture_gain_db\": " << (20 + 2 * mic_vol) << ",\n"
-         << "  \"video_format\": \"YUYV\",\n"
-         << "  \"video_width\": " << width << ",\n"
-         << "  \"video_height\": " << height << ",\n"
+         << "  \"video_format\": \"" << actual_fmt << "\",\n"
+         << "  \"video_width\": " << actual_w << ",\n"
+         << "  \"video_height\": " << actual_h << ",\n"
          << "  \"video_fps_requested\": " << fps << ",\n"
          << "  \"manual_exposure\": " << (manual_exp ? "true" : "false") << ",\n"
          << "  \"exposure_time_absolute\": " << exposure << ",\n"
          << "  \"camera_gain\": " << cam_gain << ",\n"
          << "  \"gate_t_mono_s\": " << std::setprecision(9) << t_gate << std::setprecision(6) << ",\n"
          << "  \"audio_sto_ms_cam1_minus_cam2\": " << sto_ms << ",\n"
-         << "  \"audio_rel_sro_ppm_cam1_minus_cam2\": " << rel_sro_ppm << ",\n"
-         << "  \"cameras\": {\n";
+         << "  \"audio_rel_sro_ppm_cam1_minus_cam2\": " << rel_sro_ppm << ",\n";
+
+    if (!cues.empty()) {
+        meta << "  \"cues\": [\n";
+        for (size_t ci = 0; ci < cues.size(); ++ci) {
+            const auto& c = cues[ci];
+            meta << "    {\"id\": \"" << json_escape(c.id)
+                 << "\", \"split\": \"" << json_escape(c.split)
+                 << "\", \"start_s\": " << c.start_s
+                 << ", \"end_s\": " << c.end_s
+                 << ", \"title\": \"" << json_escape(c.title) << "\"}"
+                 << (ci + 1 < cues.size() ? "," : "") << "\n";
+        }
+        meta << "  ],\n";
+    }
+
+    meta << "  \"cameras\": {\n";
     for (size_t i = 0; i < 2; ++i) {
         const auto& c = cams[i];
         const auto& a = a_stats[i];
         const auto& v = v_stats[i];
+        double avg_kb = (v.frames_saved > 0)
+            ? (static_cast<double>(v.total_bytes) / static_cast<double>(v.frames_saved) / 1024.0)
+            : 0.0;
         meta << "    \"" << c.name << "\": {\n"
              << "      \"alsa_dev\": \"" << c.alsa_dev << "\",\n"
              << "      \"video_dev\": \"" << c.video_dev << "\",\n"
@@ -847,9 +1035,13 @@ int main(int argc, char** argv) {
              << "      \"est_t0_mono_s\": " << std::setprecision(9) << a.est_t0_mono_s << std::setprecision(6) << ",\n"
              << "      \"meas_rate_hz\": " << a.meas_rate_hz << ",\n"
              << "      \"ppm_vs_monotonic\": " << a.ppm_vs_monotonic << ",\n"
+             << "      \"video_format\": \"" << v.actual_format << "\",\n"
+             << "      \"video_width\": " << v.width << ",\n"
+             << "      \"video_height\": " << v.height << ",\n"
              << "      \"video_frames\": " << v.frames_saved << ",\n"
              << "      \"video_error_frames\": " << v.error_frames << ",\n"
              << "      \"video_meas_fps\": " << v.meas_fps << ",\n"
+             << "      \"video_avg_kb\": " << avg_kb << ",\n"
              << "      \"video_avg_mean_y\": " << v.max_luma_mean << ",\n"
              << "      \"video_peak_y\": " << static_cast<int>(v.max_pixel_y) << "\n"
              << "    }" << (i == 0 ? "," : "") << "\n";
@@ -861,15 +1053,21 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < 2; ++i) {
         const auto& a = a_stats[i];
         const auto& v = v_stats[i];
+        double avg_kb = (v.frames_saved > 0)
+            ? (static_cast<double>(v.total_bytes) / static_cast<double>(v.frames_saved) / 1024.0)
+            : 0.0;
         std::cout << std::fixed << std::setprecision(1)
                   << "  [" << cams[i].name << "] audio=" << (static_cast<double>(a.total_frames) / kSampleRate)
                   << "s xruns=" << a.xruns
                   << " | RMS=(" << a.rms_l_dbfs << ", " << a.rms_r_dbfs << ") dBFS"
                   << " Peak=(" << a.peak_l_dbfs << ", " << a.peak_r_dbfs << ") dBFS"
                   << " clipped=" << a.clipped_samples
-                  << " | video=" << v.frames_saved << " frames (" << v.meas_fps << " fps, err="
-                  << v.error_frames << ", avgY=" << v.max_luma_mean
-                  << ", maxY=" << static_cast<int>(v.max_pixel_y) << ")\n";
+                  << " | video=" << v.frames_saved << " " << v.actual_format << " frames (" << v.meas_fps
+                  << " fps, err=" << v.error_frames << ", " << avg_kb << " KB/f";
+        if (v.actual_format == "YUYV") {
+            std::cout << ", avgY=" << v.max_luma_mean << ", maxY=" << static_cast<int>(v.max_pixel_y);
+        }
+        std::cout << ")\n";
     }
     std::cout << std::fixed << std::setprecision(2)
               << "  [SYNC] HW sample-0 offset (cam1 - cam2): " << sto_ms << " ms"
