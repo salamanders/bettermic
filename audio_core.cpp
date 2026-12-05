@@ -19,11 +19,13 @@
 
 #include <alsa/asoundlib.h>
 #include <arpa/inet.h>
+#include <linux/futex.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -33,7 +35,6 @@
 #include <chrono>
 #include <cmath>
 #include <complex>
-#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -43,7 +44,6 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -127,7 +127,7 @@ private:
     std::array<std::complex<float>, kNfft> twiddle_inv_{};
 };
 
-// ---------- Bounded stereo hop queue (handles async USB clock slip cleanly) ----------
+// ---------- Lock-free SPSC stereo hop ring (wait-free producer, futex-backed consumer wait) ----------
 struct StereoHop {
     std::array<float, kHop> l{};
     std::array<float, kHop> r{};
@@ -135,61 +135,115 @@ struct StereoHop {
 
 class HopRing {
 public:
-    explicit HopRing(size_t capacity = 6) : cap_(capacity), buf_(capacity) {}
+    explicit HopRing(size_t min_capacity = 6) {
+        size_t cap = 2;
+        while (cap < min_capacity) cap <<= 1;
+        cap_ = cap;
+        mask_ = cap - 1;
+        buf_.resize(cap_);
+    }
 
+    // Producer-only (single capture thread): wait-free push; drops incoming hop if full.
     void push(const StereoHop& h) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (count_ == cap_) {
-                head_ = (head_ + 1) % cap_;
-                --count_;
-                ++slips_;
-            }
-            buf_[tail_] = h;
-            tail_ = (tail_ + 1) % cap_;
-            ++count_;
+        const uint64_t t = tail_.load(std::memory_order_relaxed);
+        const uint64_t hd = head_.load(std::memory_order_acquire);
+        if (t - hd >= cap_) {
+            slips_.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
-        cv_.notify_one();
+        buf_[t & mask_] = h;
+        const uint64_t next_t = t + 1;
+        tail_.store(next_t, std::memory_order_release);
+        wake_seq_.store(static_cast<uint32_t>(next_t), std::memory_order_release);
+        // Pair with consumer_waiting_ store in pop_wait() to guarantee zero missed wakeups.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (consumer_waiting_.load(std::memory_order_relaxed) != 0) {
+            static_assert(std::atomic<uint32_t>::is_always_lock_free,
+                          "futex requires lock-free 32-bit atomic");
+            static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
+                          "futex requires 32-bit atomic storage");
+            ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&wake_seq_),
+                      FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+        }
     }
 
+    // Consumer-only (DSP thread): wait-free non-blocking pop.
+    bool try_pop(StereoHop& out) {
+        const uint64_t hd = head_.load(std::memory_order_relaxed);
+        const uint64_t t = tail_.load(std::memory_order_acquire);
+        if (t == hd) return false;
+        out = buf_[hd & mask_];
+        head_.store(hd + 1, std::memory_order_release);
+        return true;
+    }
+
+    // Consumer-only (DSP thread): lock-free pop, parking via private futex only when empty.
     bool pop_wait(StereoHop& out, int timeout_ms = 50) {
-        std::unique_lock<std::mutex> lk(mu_);
-        if (!cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
-                          [&] { return count_ > 0 || !g_running.load(); })) {
-            return false;
+        if (try_pop(out)) return true;
+
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeout_ms);
+        while (g_running.load(std::memory_order_acquire)) {
+            const uint32_t seq = wake_seq_.load(std::memory_order_acquire);
+            consumer_waiting_.store(1, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+
+            if (try_pop(out)) {
+                consumer_waiting_.store(0, std::memory_order_relaxed);
+                return true;
+            }
+            if (!g_running.load(std::memory_order_acquire)) {
+                consumer_waiting_.store(0, std::memory_order_relaxed);
+                return false;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                consumer_waiting_.store(0, std::memory_order_relaxed);
+                return false;
+            }
+            const auto rem_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+            timespec ts{};
+            ts.tv_sec = static_cast<time_t>(rem_ns / 1000000000LL);
+            ts.tv_nsec = static_cast<long>(rem_ns % 1000000000LL);
+
+            ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&wake_seq_),
+                      FUTEX_WAIT_PRIVATE, seq, &ts, nullptr, 0);
+            consumer_waiting_.store(0, std::memory_order_relaxed);
+
+            if (try_pop(out)) return true;
         }
-        if (count_ == 0) return false;
-        out = buf_[head_];
-        head_ = (head_ + 1) % cap_;
-        --count_;
-        return true;
+        return false;
     }
 
+    // Consumer-only (DSP thread): wait-free pop that trims backlog > 2 hops for async USB clock slip.
     bool pop_latest_synced(StereoHop& out) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (count_ == 0) return false;
-        while (count_ > 2) {
-            head_ = (head_ + 1) % cap_;
-            --count_;
-            ++slips_;
+        uint64_t hd = head_.load(std::memory_order_relaxed);
+        const uint64_t t = tail_.load(std::memory_order_acquire);
+        const uint64_t avail = t - hd;
+        if (avail == 0) return false;
+        if (avail > 2) {
+            const uint64_t drop = avail - 2;
+            hd += drop;
+            slips_.fetch_add(drop, std::memory_order_relaxed);
         }
-        out = buf_[head_];
-        head_ = (head_ + 1) % cap_;
-        --count_;
+        out = buf_[hd & mask_];
+        head_.store(hd + 1, std::memory_order_release);
         return true;
     }
 
-    uint64_t slips() const { return slips_.load(); }
+    uint64_t slips() const { return slips_.load(std::memory_order_relaxed); }
 
 private:
-    size_t cap_;
+    size_t cap_ = 0;
+    size_t mask_ = 0;
     std::vector<StereoHop> buf_;
-    size_t head_ = 0;
-    size_t tail_ = 0;
-    size_t count_ = 0;
+
+    alignas(64) std::atomic<uint64_t> head_{0};
+    alignas(64) std::atomic<uint64_t> tail_{0};
+    std::atomic<uint32_t> wake_seq_{0};
+    std::atomic<uint32_t> consumer_waiting_{0};
     std::atomic<uint64_t> slips_{0};
-    std::mutex mu_;
-    std::condition_variable cv_;
 };
 
 // ---------- Lock-free shared steering parameters ----------

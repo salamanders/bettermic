@@ -5,7 +5,9 @@
 
 # --- Project Binaries & Build Outputs (C/C++) ---
 audio_core
+audio_core_debug
 record_session
+record_session_debug
 *.o
 *.obj
 *.lo
