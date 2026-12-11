@@ -1,0 +1,6 @@
+# Large ROM / GApps / partition binaries and generated wallpaper (auto-fetched / generated on demand)
+files/
+
+# Device-specific snapshots & backups (contain device serials / user data — NEVER commit)
+device_snapshot_*.txt
+backups/
