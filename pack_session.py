@@ -21,7 +21,10 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import wave
 from pathlib import Path
+
+from session_io import _cam_sort_key, list_session_cameras
 
 
 def sha256_file(path: Path) -> str:
@@ -33,6 +36,55 @@ def sha256_file(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def _probe_audio_stream(path: Path) -> tuple[int, int]:
+    kv_out = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=channels,sample_rate",
+            "-of",
+            "default=noprint_wrappers=1",
+            str(path),
+        ],
+        text=True,
+    )
+    vals: dict[str, int] = {}
+    for line in kv_out.splitlines():
+        if "=" in line:
+            k, v = line.strip().split("=", 1)
+            if v.isdigit():
+                vals[k] = int(v)
+    return vals.get("channels", 2), vals.get("sample_rate", 32000)
+
+
+def _wav_pcm_sha256(wav_path: Path) -> tuple[str | None, int, int, bool]:
+    """Return (pcm_sha256, channels, sample_rate, is_std_44b_pcm) if readable via wave."""
+    try:
+        with wave.open(str(wav_path), "rb") as w:
+            nch = w.getnchannels()
+            fs = w.getframerate()
+            sw = w.getsampwidth()
+            if sw != 2:
+                return None, nch, fs, False
+            h = hashlib.sha256()
+            nframes = w.getnframes()
+            data_bytes = nframes * nch * sw
+            while True:
+                chunk = w.readframes(262144)
+                if not chunk:
+                    break
+                h.update(chunk)
+            is_std_44 = wav_path.stat().st_size == (44 + data_bytes)
+            return h.hexdigest(), nch, fs, is_std_44
+    except wave.Error:
+        nch, fs = _probe_audio_stream(wav_path)
+        return None, nch, fs, False
 
 
 def pack_session(
@@ -51,61 +103,85 @@ def pack_session(
         out_tar = session_dir.parent / f"{name}.tar"
     out_tar = out_tar.resolve()
 
+    cam_names = list_session_cameras(session_dir)
+    wav_paths_by_stem: dict[str, Path] = {}
+    for cam in cam_names:
+        wp = session_dir / f"{cam}.wav"
+        if wp.is_file():
+            wav_paths_by_stem[cam] = wp
+    for wp in sorted(session_dir.glob("cam*.wav"), key=lambda p: _cam_sort_key(p.stem)):
+        wav_paths_by_stem.setdefault(wp.stem, wp)
+
     with tempfile.TemporaryDirectory(prefix="bettermic_pack_") as tmp:
         stage = Path(tmp) / name
         stage.mkdir(parents=True, exist_ok=True)
 
-        # Convert cam1.wav / cam2.wav to lossless FLAC
-        manifest: dict = {"session_name": name, "files": {}, "phones": {}}
-        for cam in ("cam1", "cam2"):
-            wav_p = session_dir / f"{cam}.wav"
-            if wav_p.exists():
-                flac_p = stage / f"{cam}.flac"
-                subprocess.run(
-                    [
-                        "ffmpeg",
-                        "-y",
-                        "-v",
-                        "error",
-                        "-i",
-                        str(wav_p),
-                        "-c:a",
-                        "flac",
-                        "-compression_level",
-                        str(flac_level),
-                        str(flac_p),
-                    ],
-                    check=True,
-                )
-                manifest["files"][flac_p.name] = {
-                    "sha256": sha256_file(flac_p),
-                    "bytes": flac_p.stat().st_size,
-                    "source_wav_sha256": sha256_file(wav_p),
-                }
+        manifest: dict = {
+            "session_name": name,
+            "cameras": cam_names,
+            "files": {},
+            "phones": {},
+        }
+        for stem in sorted(wav_paths_by_stem.keys(), key=_cam_sort_key):
+            wav_p = wav_paths_by_stem[stem]
+            flac_p = stage / f"{stem}.flac"
+            pcm_sha, nch, fs, is_std_44 = _wav_pcm_sha256(wav_p)
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(wav_p),
+                    "-c:a",
+                    "flac",
+                    "-compression_level",
+                    str(flac_level),
+                    str(flac_p),
+                ],
+                check=True,
+            )
+            entry = {
+                "sha256": sha256_file(flac_p),
+                "bytes": flac_p.stat().st_size,
+                "source_wav_sha256": sha256_file(wav_p),
+                "channels": nch,
+                "sample_rate": fs,
+                "std_44b_header": is_std_44,
+            }
+            if pcm_sha is not None:
+                entry["source_pcm_sha256"] = pcm_sha
+            manifest["files"][flac_p.name] = entry
 
-        # Copy metadata, timestamps, video, and preflight images if present
-        keep_names = [
-            "meta.json",
-            "cam1_audio_ts.csv",
-            "cam2_audio_ts.csv",
-            "cam1_video_ts.csv",
-            "cam2_video_ts.csv",
-            "cam1_video.mjpg",
-            "cam2_video.mjpg",
-            "cam1_video.yuyv",
-            "cam2_video.yuyv",
-            "preflight_raw.jpg",
-            "preflight_boosted.jpg",
-        ]
-        for fname in keep_names:
-            src = session_dir / fname
-            if src.exists():
-                dst = stage / fname
-                shutil.copy2(src, dst)
-                manifest["files"][fname] = {
-                    "sha256": sha256_file(dst),
-                    "bytes": dst.stat().st_size,
-                }
+        # Collect metadata, camera timestamp CSVs, camera video files, and preflight images
+        keep_paths: list[Path] = []
+        for fixed_name in ("meta.json", "preflight_raw.jpg", "preflight_boosted.jpg"):
+            p = session_dir / fixed_name
+            if p.is_file():
+                keep_paths.append(p)
+
+        seen_names = {p.name for p in keep_paths}
+        patterns = ("cam*_audio_ts.csv", "cam*_video_ts.csv", "cam*_video.mjpg", "cam*_video.yuyv")
+        for pat in patterns:
+            for p in sorted(session_dir.glob(pat), key=lambda q: _cam_sort_key(q.name)):
+                if p.is_file() and p.name not in seen_names:
+                    seen_names.add(p.name)
+                    keep_paths.append(p)
+        for cam in cam_names:
+            for suffix in ("_audio_ts.csv", "_video_ts.csv", "_video.mjpg", "_video.yuyv"):
+                p = session_dir / f"{cam}{suffix}"
+                if p.is_file() and p.name not in seen_names:
+                    seen_names.add(p.name)
+                    keep_paths.append(p)
+
+        for src in keep_paths:
+            dst = stage / src.name
+            shutil.copy2(src, dst)
+            manifest["files"][src.name] = {
+                "sha256": sha256_file(dst),
+                "bytes": dst.stat().st_size,
+            }
 
         # Include optional close-mic phone voice memos
         for key, p in (("phone_a", phone_a), ("phone_b", phone_b)):
@@ -155,6 +231,7 @@ def unpack_session(tar_path: Path, dest_root: Path) -> Path:
             tf.extractall(dest_root)
 
     out_dir = dest_root / session_name
+    manifest: dict = {}
     manifest_p = out_dir / "bundle_manifest.json"
     if manifest_p.exists():
         manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
@@ -166,25 +243,57 @@ def unpack_session(tar_path: Path, dest_root: Path) -> Path:
             if got != info["sha256"]:
                 raise ValueError(f"Checksum mismatch for {fname}: expected {info['sha256']}, got {got}")
 
-    # Restore bit-exact 16-bit WAVs from FLAC
-    for cam in ("cam1", "cam2"):
-        flac_p = out_dir / f"{cam}.flac"
-        wav_p = out_dir / f"{cam}.wav"
-        if flac_p.exists() and not wav_p.exists():
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-v",
-                    "error",
-                    "-i",
-                    str(flac_p),
-                    "-c:a",
-                    "pcm_s16le",
-                    str(wav_p),
-                ],
-                check=True,
-            )
+    # Restore bit-exact 16-bit PCM WAVs from every FLAC file in the session
+    files_meta = manifest.get("files", {})
+    for flac_p in sorted(out_dir.glob("*.flac"), key=lambda p: _cam_sort_key(p.stem)):
+        wav_p = out_dir / f"{flac_p.stem}.wav"
+        info = files_meta.get(flac_p.name, {})
+        if not wav_p.exists():
+            nch = info.get("channels")
+            fs = info.get("sample_rate")
+            if nch is None or fs is None:
+                nch, fs = _probe_audio_stream(flac_p)
+            with tempfile.NamedTemporaryFile(suffix=".raw", delete=True) as tmp_raw:
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-v",
+                        "error",
+                        "-i",
+                        str(flac_p),
+                        "-f",
+                        "s16le",
+                        "-c:a",
+                        "pcm_s16le",
+                        tmp_raw.name,
+                    ],
+                    check=True,
+                )
+                pcm_sha = sha256_file(Path(tmp_raw.name))
+                exp_pcm_sha = info.get("source_pcm_sha256")
+                if exp_pcm_sha and pcm_sha != exp_pcm_sha:
+                    raise ValueError(
+                        f"PCM checksum mismatch restoring {wav_p.name}: expected {exp_pcm_sha}, got {pcm_sha}"
+                    )
+                with wave.open(str(wav_p), "wb") as wf:
+                    wf.setnchannels(int(nch))
+                    wf.setsampwidth(2)
+                    wf.setframerate(int(fs))
+                    with open(tmp_raw.name, "rb") as rf:
+                        while True:
+                            chunk = rf.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            wf.writeframes(chunk)
+
+        exp_wav_sha = info.get("source_wav_sha256")
+        if exp_wav_sha and info.get("std_44b_header", True):
+            got_wav_sha = sha256_file(wav_p)
+            if got_wav_sha != exp_wav_sha:
+                raise ValueError(
+                    f"WAV checksum mismatch for {wav_p.name}: expected {exp_wav_sha}, got {got_wav_sha}"
+                )
 
     print(f"Unpacked and verified: {out_dir}")
     return out_dir
@@ -201,7 +310,7 @@ def main() -> int:
     p_pack.add_argument("--out", type=Path, default=None, help="Output .tar path")
     p_pack.add_argument("--flac-level", type=int, default=5, help="FLAC compression 0..8 (default: 5)")
 
-    p_unpack = sub.add_parser("unpack", help="Unpack a .tar archive and restore cam1/cam2 WAVs")
+    p_unpack = sub.add_parser("unpack", help="Unpack a .tar archive and restore camera WAVs")
     p_unpack.add_argument("archive", type=Path, help="Path to .tar archive")
     p_unpack.add_argument("--dest", type=Path, default=Path("recordings"), help="Destination directory")
 

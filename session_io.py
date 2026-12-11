@@ -11,6 +11,7 @@ Provides:
 
 import csv
 import json
+import re
 import subprocess
 import tempfile
 import wave
@@ -22,10 +23,71 @@ import numpy as np
 from scipy import signal
 
 
+def _cam_sort_key(name: str) -> tuple[int, str, int, str]:
+    m = re.match(r"^([a-zA-Z_-]*?)(\d+)$", name)
+    if m:
+        return (0, m.group(1), int(m.group(2)), name)
+    return (1, name, 0, name)
+
+
 def load_session_meta(session_dir: Path) -> dict[str, Any]:
     session_dir = Path(session_dir)
     with open(session_dir / "meta.json", "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def list_session_cameras(session_dir: Path, meta: dict[str, Any] | None = None) -> list[str]:
+    """Return ordered list of camera names in a recording folder (cam1..camN)."""
+    session_dir = Path(session_dir)
+    if meta is None:
+        meta_path = session_dir / "meta.json"
+        meta = load_session_meta(session_dir) if meta_path.is_file() else {}
+    order = meta.get("camera_order")
+    if isinstance(order, list) and order:
+        return [str(x) for x in order]
+    cams = meta.get("cameras")
+    if isinstance(cams, dict) and cams:
+        return sorted((str(k) for k in cams.keys()), key=_cam_sort_key)
+    found: set[str] = set()
+    for p in session_dir.iterdir():
+        if not p.is_file():
+            continue
+        if p.suffix.lower() == ".wav" and p.stem.startswith("cam"):
+            found.add(p.stem)
+        elif p.name.endswith("_video.mjpg"):
+            found.add(p.name[: -len("_video.mjpg")])
+        elif p.name.endswith("_video.yuyv"):
+            found.add(p.name[: -len("_video.yuyv")])
+    return sorted(found, key=_cam_sort_key)
+
+
+def has_camera_video(session_dir: Path, cam_name: str, meta: dict[str, Any] | None = None) -> bool:
+    session_dir = Path(session_dir)
+    mjpg = session_dir / f"{cam_name}_video.mjpg"
+    yuyv = session_dir / f"{cam_name}_video.yuyv"
+    ts_csv = session_dir / f"{cam_name}_video_ts.csv"
+    if not ts_csv.is_file():
+        return False
+    if meta is not None:
+        cmeta = meta.get("cameras", {}).get(cam_name)
+        if isinstance(cmeta, dict):
+            if cmeta.get("has_video") is False:
+                return False
+            if "video_frames" in cmeta and int(cmeta.get("video_frames", 0)) <= 0:
+                return False
+    return (mjpg.is_file() and mjpg.stat().st_size > 0) or (yuyv.is_file() and yuyv.stat().st_size > 0)
+
+
+def has_camera_audio(session_dir: Path, cam_name: str, meta: dict[str, Any] | None = None) -> bool:
+    session_dir = Path(session_dir)
+    wav_p = session_dir / f"{cam_name}.wav"
+    if not wav_p.is_file() or wav_p.stat().st_size <= 44:
+        return False
+    if meta is not None:
+        cmeta = meta.get("cameras", {}).get(cam_name)
+        if isinstance(cmeta, dict) and cmeta.get("has_audio") is False:
+            return False
+    return True
 
 
 def load_csv(path: Path) -> list[dict[str, str]]:
@@ -33,20 +95,44 @@ def load_csv(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(f))
 
 
+def load_wav_audio(path: Path) -> tuple[int, np.ndarray]:
+    """Load 16-bit PCM WAV with 1, 2, or M channels as float64 array of shape (N, nch)."""
+    path = Path(path)
+    try:
+        with wave.open(str(path), "rb") as w:
+            fs = w.getframerate()
+            nch = w.getnchannels()
+            sw = w.getsampwidth()
+            raw = w.readframes(w.getnframes())
+        if sw == 2:
+            arr = np.frombuffer(raw, dtype=np.int16).reshape(-1, nch).astype(np.float64) / 32768.0
+            return fs, arr
+    except wave.Error:
+        pass
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-c:a", "pcm_s16le", tmp.name],
+            check=True,
+        )
+        with wave.open(tmp.name, "rb") as w:
+            fs = w.getframerate()
+            nch = w.getnchannels()
+            raw = w.readframes(w.getnframes())
+        arr = np.frombuffer(raw, dtype=np.int16).reshape(-1, nch).astype(np.float64) / 32768.0
+        return fs, arr
+
+
 def load_wav_stereo(path: Path) -> tuple[int, np.ndarray]:
-    with wave.open(str(path), "rb") as w:
-        fs = w.getframerate()
-        nch = w.getnchannels()
-        raw = w.readframes(w.getnframes())
-    arr = np.frombuffer(raw, dtype=np.int16).reshape(-1, nch).astype(np.float64) / 32768.0
-    return fs, arr
+    """Backward-compatible alias for load_wav_audio."""
+    return load_wav_audio(path)
 
 
 def load_audio_any(path: Path, target_fs: int = 32000, mono: bool = False) -> tuple[int, np.ndarray]:
     """Load WAV, FLAC, M4A, MP3, or OGG via ffmpeg/wave resampled to target_fs float64."""
     path = Path(path)
     if path.suffix.lower() == ".wav":
-        fs, arr = load_wav_stereo(path)
+        fs, arr = load_wav_audio(path)
         if fs == target_fs:
             if mono and arr.ndim == 2:
                 return fs, np.mean(arr, axis=1)
@@ -69,7 +155,7 @@ def load_audio_any(path: Path, target_fs: int = 32000, mono: bool = False) -> tu
             tmp.name,
         ]
         subprocess.run(cmd, check=True)
-        fs, arr = load_wav_stereo(Path(tmp.name))
+        fs, arr = load_wav_audio(Path(tmp.name))
         if mono and arr.ndim == 2:
             arr = arr[:, 0]
         return fs, arr

@@ -60,8 +60,11 @@ constexpr int kSrpLo = 16;       // 1000 Hz (16 * 62.5 Hz)
 constexpr int kSrpHi = 64;       // 4000 Hz (64 * 62.5 Hz) -> 49 bins
 constexpr int kSrpBins = kSrpHi - kSrpLo + 1;
 constexpr int kGridN = 33;       // -48..+48 deg in 3 deg steps
+constexpr int kMaxCams = 8;
+constexpr int kMaxMicsPerCam = 8;
 constexpr uint32_t kBlochMagic = 0x424C4348u;
 constexpr uint32_t kBlochVersion = 1u;
+constexpr uint32_t kBlochVersionV2 = 2u;
 constexpr int kBlochKm = 129;    // 0..8000 Hz at 62.5 Hz/bin
 constexpr int kBlochGrid = 25;   // -45..+45 deg in 3.75 deg steps
 constexpr int kBlochPairs = kBlochGrid * kBlochGrid;
@@ -72,6 +75,28 @@ std::atomic<bool> g_running{true};
 
 void handle_signal(int) {
     g_running.store(false);
+}
+
+std::string to_lower_copy(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string trim_copy(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+bool parse_float_token(const char* s, float& out) {
+    if (!s || *s == '\0') return false;
+    char* endp = nullptr;
+    float v = std::strtof(s, &endp);
+    if (endp == s || *endp != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
 }
 
 // ---------- Lightweight in-place radix-2 FFT (N = 512) ----------
@@ -127,15 +152,15 @@ private:
     std::array<std::complex<float>, kNfft> twiddle_inv_{};
 };
 
-// ---------- Lock-free SPSC stereo hop ring (wait-free producer, futex-backed consumer wait) ----------
-struct StereoHop {
-    std::array<float, kHop> l{};
-    std::array<float, kHop> r{};
+// ---------- Lock-free SPSC multi-channel hop ring (wait-free producer, futex-backed consumer wait) ----------
+struct CamHop {
+    int channels = 0;
+    std::array<std::array<float, kHop>, kMaxMicsPerCam> ch{};
 };
 
 class HopRing {
 public:
-    explicit HopRing(size_t min_capacity = 6) {
+    explicit HopRing(size_t min_capacity = 8) {
         size_t cap = 2;
         while (cap < min_capacity) cap <<= 1;
         cap_ = cap;
@@ -144,7 +169,7 @@ public:
     }
 
     // Producer-only (single capture thread): wait-free push; drops incoming hop if full.
-    void push(const StereoHop& h) {
+    void push(const CamHop& h) {
         const uint64_t t = tail_.load(std::memory_order_relaxed);
         const uint64_t hd = head_.load(std::memory_order_acquire);
         if (t - hd >= cap_) {
@@ -168,7 +193,7 @@ public:
     }
 
     // Consumer-only (DSP thread): wait-free non-blocking pop.
-    bool try_pop(StereoHop& out) {
+    bool try_pop(CamHop& out) {
         const uint64_t hd = head_.load(std::memory_order_relaxed);
         const uint64_t t = tail_.load(std::memory_order_acquire);
         if (t == hd) return false;
@@ -178,7 +203,7 @@ public:
     }
 
     // Consumer-only (DSP thread): lock-free pop, parking via private futex only when empty.
-    bool pop_wait(StereoHop& out, int timeout_ms = 50) {
+    bool pop_wait(CamHop& out, int timeout_ms = 50) {
         if (try_pop(out)) return true;
 
         const auto deadline = std::chrono::steady_clock::now() +
@@ -217,7 +242,7 @@ public:
     }
 
     // Consumer-only (DSP thread): wait-free pop that trims backlog > 2 hops for async USB clock slip.
-    bool pop_latest_synced(StereoHop& out) {
+    bool pop_latest_synced(CamHop& out) {
         uint64_t hd = head_.load(std::memory_order_relaxed);
         const uint64_t t = tail_.load(std::memory_order_acquire);
         const uint64_t avail = t - hd;
@@ -237,7 +262,7 @@ public:
 private:
     size_t cap_ = 0;
     size_t mask_ = 0;
-    std::vector<StereoHop> buf_;
+    std::vector<CamHop> buf_;
 
     alignas(64) std::atomic<uint64_t> head_{0};
     alignas(64) std::atomic<uint64_t> tail_{0};
@@ -256,22 +281,43 @@ enum class SteerMode : int {
     kBlochSep = 5,
 };
 
+struct CamControl {
+    std::atomic<float> deg{0.0f};
+    std::atomic<bool> angle_active{true};
+    std::atomic<int> channels{0};
+    std::atomic<int> ch_l{0};
+    std::atomic<int> ch_r{1};
+    std::atomic<float> d_m{0.075f};
+    std::atomic<float> offset_s{0.0f};
+    std::atomic<float> r_inv_gain{1.0f};
+    std::atomic<float> srp_ref{0.35f};
+    std::atomic<float> level_trim{1.0f};
+    std::atomic<uint64_t> xruns{0};
+    bool cal_overridden = false;
+};
+
 struct ControlState {
-    std::atomic<float> deg_cam1{0.0f};
-    std::atomic<float> deg_cam2{0.0f};
+    ControlState() {
+        // Backward-compatible C925e calibration defaults for slots 0 & 1; neutral for slots 2..7
+        cam[0].d_m.store(0.0846f);
+        cam[0].offset_s.store(-5.3e-6f);
+        cam[0].r_inv_gain.store(1.718f);  // 1 / 10^(-4.70/20)
+        cam[0].srp_ref.store(0.270f);
+
+        cam[1].d_m.store(0.0703f);
+        cam[1].offset_s.store(8.6e-6f);
+        cam[1].r_inv_gain.store(1.302f);  // 1 / 10^(-2.29/20)
+        cam[1].srp_ref.store(0.451f);
+    }
+
+    std::array<CamControl, kMaxCams> cam{};
+    std::atomic<int> num_cams{0};
+    std::atomic<int> primary_cam{-1};      // -1 = auto, 0..N-1 = explicit 0-based index
+    std::atomic<int> active_primary{0};
+    std::atomic<float> ild_weight{0.0f};
     std::atomic<int> mode{static_cast<int>(SteerMode::kSrp)};
     std::atomic<float> floor_gain{0.04f};
     std::atomic<bool> floor_overridden{false};
-
-    // Per-camera calibrated spacing (m), zero-offset (s), FR/FL linear gain trim, and on-target SRP ref
-    std::atomic<float> d_cam1_m{0.0846f};
-    std::atomic<float> d_cam2_m{0.0703f};
-    std::atomic<float> cam1_offset_s{-5.3e-6f};
-    std::atomic<float> cam2_offset_s{8.6e-6f};
-    std::atomic<float> cam1_r_inv_gain{1.718f};  // 1 / 10^(-4.70/20) to equalize FR to FL
-    std::atomic<float> cam2_r_inv_gain{1.302f};  // 1 / 10^(-2.29/20)
-    std::atomic<float> srp_ref1{0.270f};
-    std::atomic<float> srp_ref2{0.451f};
     std::atomic<uint32_t> cal_version{1};
 
     // Telemetry updated by DSP thread
@@ -279,27 +325,31 @@ struct ControlState {
     std::atomic<float> last_rms_dbfs{-90.0f};
     std::atomic<float> last_hop_us{0.0f};
     std::atomic<uint64_t> hops_processed{0};
-    std::atomic<uint64_t> xruns_cam1{0};
-    std::atomic<uint64_t> xruns_cam2{0};
     std::atomic<uint64_t> xruns_out{0};
 };
 
-// ---------- Calibrated Stokes/Bloch-Sphere GLRT Tables (loaded from 0-30s binary) ----------
+// ---------- Calibrated Stokes/Bloch-Sphere GLRT Tables (v1 dual-cam or v2 N-cam) ----------
+struct BlochCamCal {
+    bool valid = false;
+    float weight = 1.0f;
+    float fast_blend = 0.0f;
+    float alpha_fast = 0.24f;
+    float alpha_slow = 0.10f;
+    float slope = 0.0f;
+    float off = 0.0f;
+    float ref = 0.35f;
+    std::array<float, kBins> g_inv{};
+    std::array<float, kBlochGrid> g_u{};
+    std::array<std::array<std::array<float, 3>, kBlochGrid>, kBlochKm> W_kgc{};
+    std::array<std::array<float, kBlochGrid>, kBlochKm> c_kg{};
+    std::array<std::array<float, kBlochPairs>, kBlochKm> D_kgg{};
+};
+
 struct BlochCalData {
     bool valid = false;
-    float slope1 = 0.0f, off1 = 0.0f, ref1 = 0.27f;
-    float slope2 = 0.0f, off2 = 0.0f, ref2 = 0.45f;
+    uint32_t version = 0;
     float st_a = 1.0f, st_b = 0.0f;
-    std::array<float, kBins> g1_inv{};
-    std::array<float, kBins> g2_inv{};
-    std::array<float, kBlochGrid> g_u1{};
-    std::array<float, kBlochGrid> g_u2{};
-    std::array<std::array<std::array<float, 3>, kBlochGrid>, kBlochKm> W1_kgc{};
-    std::array<std::array<float, kBlochGrid>, kBlochKm> c1_kg{};
-    std::array<std::array<float, kBlochPairs>, kBlochKm> D1_kgg{};
-    std::array<std::array<std::array<float, 3>, kBlochGrid>, kBlochKm> W2_kgc{};
-    std::array<std::array<float, kBlochGrid>, kBlochKm> c2_kg{};
-    std::array<std::array<float, kBlochPairs>, kBlochKm> D2_kgg{};
+    std::vector<BlochCamCal> cams;
 };
 
 bool load_bloch_cal_file(const std::string& path, BlochCalData& out, ControlState& ctrl) {
@@ -310,21 +360,13 @@ bool load_bloch_cal_file(const std::string& path, BlochCalData& out, ControlStat
     }
     uint32_t hdr[4] = {0, 0, 0, 0};
     ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-    if (!ifs || hdr[0] != kBlochMagic || hdr[1] != kBlochVersion ||
-        hdr[2] != static_cast<uint32_t>(kBlochKm) || hdr[3] != static_cast<uint32_t>(kBlochGrid)) {
+    if (!ifs || hdr[0] != kBlochMagic ||
+        (hdr[1] != kBlochVersion && hdr[1] != kBlochVersionV2) ||
+        hdr[2] != static_cast<uint32_t>(kBlochKm) ||
+        hdr[3] != static_cast<uint32_t>(kBlochGrid)) {
         std::cerr << "[CAL] Invalid header in calibration file: " << path << "\n";
         return false;
     }
-    float sc[8] = {};
-    ifs.read(reinterpret_cast<char*>(sc), sizeof(sc));
-    out.slope1 = sc[0];
-    out.off1 = sc[1];
-    out.ref1 = std::max(0.15f, sc[2]);
-    out.slope2 = sc[3];
-    out.off2 = sc[4];
-    out.ref2 = std::max(0.15f, sc[5]);
-    out.st_a = sc[6];
-    out.st_b = sc[7];
 
     auto read_floats = [&](float* dst, size_t count) -> bool {
         ifs.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(count * sizeof(float)));
@@ -335,36 +377,128 @@ bool load_bloch_cal_file(const std::string& path, BlochCalData& out, ControlStat
         return true;
     };
 
-    if (!read_floats(out.g1_inv.data(), kBins) ||
-        !read_floats(out.g2_inv.data(), kBins) ||
-        !read_floats(out.g_u1.data(), kBlochGrid) ||
-        !read_floats(out.g_u2.data(), kBlochGrid) ||
-        !read_floats(&out.W1_kgc[0][0][0], kBlochKm * kBlochGrid * 3) ||
-        !read_floats(&out.c1_kg[0][0], kBlochKm * kBlochGrid) ||
-        !read_floats(&out.D1_kgg[0][0], kBlochKm * kBlochPairs) ||
-        !read_floats(&out.W2_kgc[0][0][0], kBlochKm * kBlochGrid * 3) ||
-        !read_floats(&out.c2_kg[0][0], kBlochKm * kBlochGrid) ||
-        !read_floats(&out.D2_kgg[0][0], kBlochKm * kBlochPairs)) {
-        std::cerr << "[CAL] Truncated or non-finite table data in: " << path << "\n";
-        return false;
-    }
+    out.cams.clear();
+    out.valid = false;
+    out.version = hdr[1];
 
-    for (int k = 0; k < kBlochKm; ++k) {
-        for (int p = 0; p < kBlochPairs; ++p) {
-            if (out.D1_kgg[k][p] <= 0.0f || out.D2_kgg[k][p] <= 0.0f) {
-                std::cerr << "[CAL] Non-positive Fisher distance in: " << path << "\n";
-                return false;
+    if (hdr[1] == kBlochVersion) {
+        float sc[8] = {};
+        if (!read_floats(sc, 8)) {
+            std::cerr << "[CAL] Truncated scalar header in: " << path << "\n";
+            return false;
+        }
+        out.cams.resize(2);
+        auto& c0 = out.cams[0];
+        auto& c1 = out.cams[1];
+        c0.slope = sc[0];
+        c0.off = sc[1];
+        c0.ref = std::max(0.15f, sc[2]);
+        c0.weight = 0.35f;
+        c0.fast_blend = 0.0f;
+        c0.alpha_fast = 0.04f;
+        c0.alpha_slow = 0.04f;
+
+        c1.slope = sc[3];
+        c1.off = sc[4];
+        c1.ref = std::max(0.15f, sc[5]);
+        c1.weight = 1.0f;
+        c1.fast_blend = 0.45f;
+        c1.alpha_fast = 0.24f;
+        c1.alpha_slow = 0.10f;
+
+        out.st_a = sc[6];
+        out.st_b = sc[7];
+
+        if (!read_floats(c0.g_inv.data(), kBins) ||
+            !read_floats(c1.g_inv.data(), kBins) ||
+            !read_floats(c0.g_u.data(), kBlochGrid) ||
+            !read_floats(c1.g_u.data(), kBlochGrid) ||
+            !read_floats(&c0.W_kgc[0][0][0], kBlochKm * kBlochGrid * 3) ||
+            !read_floats(&c0.c_kg[0][0], kBlochKm * kBlochGrid) ||
+            !read_floats(&c0.D_kgg[0][0], kBlochKm * kBlochPairs) ||
+            !read_floats(&c1.W_kgc[0][0][0], kBlochKm * kBlochGrid * 3) ||
+            !read_floats(&c1.c_kg[0][0], kBlochKm * kBlochGrid) ||
+            !read_floats(&c1.D_kgg[0][0], kBlochKm * kBlochPairs)) {
+            std::cerr << "[CAL] Truncated or non-finite table data in: " << path << "\n";
+            return false;
+        }
+
+        for (int k = 0; k < kBlochKm; ++k) {
+            for (int p = 0; p < kBlochPairs; ++p) {
+                if (c0.D_kgg[k][p] <= 0.0f || c1.D_kgg[k][p] <= 0.0f) {
+                    std::cerr << "[CAL] Non-positive Fisher distance in: " << path << "\n";
+                    return false;
+                }
             }
         }
+        c0.valid = true;
+        c1.valid = true;
+        out.valid = true;
+    } else {
+        uint32_t num_cams = 0;
+        ifs.read(reinterpret_cast<char*>(&num_cams), sizeof(num_cams));
+        if (!ifs || num_cams < 1 || num_cams > static_cast<uint32_t>(kMaxCams)) {
+            std::cerr << "[CAL] Invalid num_cams=" << num_cams << " in v2 cal file: " << path << "\n";
+            return false;
+        }
+        out.cams.resize(num_cams);
+        bool any_valid = false;
+        for (uint32_t ci = 0; ci < num_cams; ++ci) {
+            uint32_t flags = 0;
+            ifs.read(reinterpret_cast<char*>(&flags), sizeof(flags));
+            if (!ifs) {
+                std::cerr << "[CAL] Truncated v2 camera header in: " << path << "\n";
+                return false;
+            }
+            float meta[7] = {};
+            if (!read_floats(meta, 7)) {
+                std::cerr << "[CAL] Non-finite v2 camera metadata in: " << path << "\n";
+                return false;
+            }
+            auto& cc = out.cams[ci];
+            cc.weight = meta[0];
+            cc.fast_blend = std::clamp(meta[1], 0.0f, 1.0f);
+            cc.alpha_fast = std::clamp(meta[2], 0.005f, 1.0f);
+            cc.alpha_slow = std::clamp(meta[3], 0.005f, 1.0f);
+            cc.slope = meta[4];
+            cc.off = meta[5];
+            cc.ref = std::max(0.15f, meta[6]);
+
+            if ((flags & 1u) != 0u) {
+                if (!read_floats(cc.g_inv.data(), kBins) ||
+                    !read_floats(cc.g_u.data(), kBlochGrid) ||
+                    !read_floats(&cc.W_kgc[0][0][0], kBlochKm * kBlochGrid * 3) ||
+                    !read_floats(&cc.c_kg[0][0], kBlochKm * kBlochGrid) ||
+                    !read_floats(&cc.D_kgg[0][0], kBlochKm * kBlochPairs)) {
+                    std::cerr << "[CAL] Truncated or non-finite v2 table data in: " << path << "\n";
+                    return false;
+                }
+                for (int k = 0; k < kBlochKm; ++k) {
+                    for (int p = 0; p < kBlochPairs; ++p) {
+                        if (cc.D_kgg[k][p] <= 0.0f) {
+                            std::cerr << "[CAL] Non-positive Fisher distance in: " << path << "\n";
+                            return false;
+                        }
+                    }
+                }
+                cc.valid = true;
+                any_valid = true;
+            }
+        }
+        if (!any_valid) {
+            std::cerr << "[CAL] v2 calibration file has no valid stereo camera tables: " << path << "\n";
+            return false;
+        }
+        out.valid = true;
     }
 
-    out.valid = true;
-    ctrl.d_cam1_m.store(out.slope1 * kSoundSpeed);
-    ctrl.d_cam2_m.store(out.slope2 * kSoundSpeed);
-    ctrl.cam1_offset_s.store(out.off1);
-    ctrl.cam2_offset_s.store(out.off2);
-    ctrl.srp_ref1.store(out.ref1);
-    ctrl.srp_ref2.store(out.ref2);
+    for (size_t ci = 0; ci < out.cams.size() && ci < static_cast<size_t>(kMaxCams); ++ci) {
+        if (!out.cams[ci].valid) continue;
+        ctrl.cam[ci].d_m.store(out.cams[ci].slope * kSoundSpeed);
+        ctrl.cam[ci].offset_s.store(out.cams[ci].off);
+        ctrl.cam[ci].srp_ref.store(out.cams[ci].ref);
+        ctrl.cam[ci].cal_overridden = true;
+    }
     ctrl.cal_version.fetch_add(1);
     return true;
 }
@@ -390,12 +524,39 @@ void try_enable_realtime(int core_id) {
 }
 
 // ---------- ALSA helpers ----------
+int probe_alsa_hw_channels(const std::string& dev) {
+    std::string hw_dev = dev;
+    if (hw_dev.rfind("plughw:", 0) == 0) {
+        hw_dev = "hw:" + hw_dev.substr(7);
+    }
+    snd_pcm_t* pcm = nullptr;
+    if (snd_pcm_open(&pcm, hw_dev.c_str(), SND_PCM_STREAM_CAPTURE, 0) < 0 || !pcm) {
+        return 2;
+    }
+    snd_pcm_hw_params_t* hw = nullptr;
+    snd_pcm_hw_params_alloca(&hw);
+    snd_pcm_hw_params_any(pcm, hw);
+    unsigned int ch_min = 0, ch_max = 0;
+    int ch_out = 2;
+    if (snd_pcm_hw_params_get_channels_min(hw, &ch_min) == 0 &&
+        snd_pcm_hw_params_get_channels_max(hw, &ch_max) == 0 &&
+        ch_max > 0) {
+        ch_out = (ch_max > 32) ? 2 : static_cast<int>(std::clamp(ch_max, 1u, static_cast<unsigned int>(kMaxMicsPerCam)));
+    }
+    snd_pcm_close(pcm);
+    return ch_out;
+}
+
 snd_pcm_t* open_alsa_pcm(const std::string& dev, snd_pcm_stream_t stream,
-                         unsigned int period_frames, unsigned int periods) {
+                         unsigned int channels, unsigned int period_frames,
+                         unsigned int periods, unsigned int* out_rate = nullptr,
+                         unsigned int* out_channels = nullptr, bool quiet = false) {
     snd_pcm_t* pcm = nullptr;
     int err = snd_pcm_open(&pcm, dev.c_str(), stream, 0);
     if (err < 0) {
-        std::cerr << "ALSA open failed for " << dev << ": " << snd_strerror(err) << "\n";
+        if (!quiet) {
+            std::cerr << "ALSA open failed for " << dev << ": " << snd_strerror(err) << "\n";
+        }
         return nullptr;
     }
 
@@ -403,8 +564,19 @@ snd_pcm_t* open_alsa_pcm(const std::string& dev, snd_pcm_stream_t stream,
     snd_pcm_hw_params_alloca(&hw);
     snd_pcm_hw_params_any(pcm, hw);
     snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED);
-    snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S16_LE);
-    snd_pcm_hw_params_set_channels(pcm, hw, 2);
+    if (snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S16_LE) < 0) {
+        if (!quiet) std::cerr << "ALSA S16_LE unsupported on " << dev << "\n";
+        snd_pcm_close(pcm);
+        return nullptr;
+    }
+    unsigned int ch = channels;
+    if (stream == SND_PCM_STREAM_PLAYBACK) {
+        snd_pcm_hw_params_set_channels_near(pcm, hw, &ch);
+    } else if (snd_pcm_hw_params_set_channels(pcm, hw, ch) < 0) {
+        if (!quiet) std::cerr << "ALSA channels=" << ch << " unsupported on " << dev << "\n";
+        snd_pcm_close(pcm);
+        return nullptr;
+    }
 
     unsigned int rate = kFs;
     snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, nullptr);
@@ -415,33 +587,75 @@ snd_pcm_t* open_alsa_pcm(const std::string& dev, snd_pcm_stream_t stream,
 
     err = snd_pcm_hw_params(pcm, hw);
     if (err < 0) {
-        std::cerr << "ALSA hw_params failed for " << dev << ": " << snd_strerror(err) << "\n";
+        if (!quiet) {
+            std::cerr << "ALSA hw_params failed for " << dev << ": " << snd_strerror(err) << "\n";
+        }
         snd_pcm_close(pcm);
         return nullptr;
     }
 
+    snd_pcm_hw_params_get_rate(hw, &rate, nullptr);
+    snd_pcm_hw_params_get_channels(hw, &ch);
+    if (out_rate) *out_rate = rate;
+    if (out_channels) *out_channels = ch;
+
     snd_pcm_prepare(pcm);
     std::cerr << "[ALSA] Opened " << dev
               << (stream == SND_PCM_STREAM_CAPTURE ? " (capture)" : " (playback)")
-              << " rate=" << rate << " period=" << period << " buffer=" << buffer << "\n";
+              << " ch=" << ch << " rate=" << rate << " period=" << period << " buffer=" << buffer << "\n";
     return pcm;
 }
 
-void capture_thread_fn(const std::string& dev, unsigned int periods,
-                       HopRing& ring, std::atomic<uint64_t>& xrun_ctr) {
-    snd_pcm_t* pcm = open_alsa_pcm(dev, SND_PCM_STREAM_CAPTURE, kHop, periods);
+void capture_thread_fn(int cam_idx, const std::string& dev, unsigned int periods,
+                       HopRing& ring, ControlState& ctrl) {
+    const int hw_ch = probe_alsa_hw_channels(dev);
+    unsigned int actual_rate = 0;
+    unsigned int actual_ch = static_cast<unsigned int>(hw_ch);
+
+    snd_pcm_t* pcm = open_alsa_pcm(dev, SND_PCM_STREAM_CAPTURE,
+                                   static_cast<unsigned int>(hw_ch), kHop, periods,
+                                   &actual_rate, &actual_ch, true);
+    if (dev.rfind("hw:", 0) == 0 && (!pcm || actual_rate != static_cast<unsigned int>(kFs))) {
+        if (pcm) {
+            snd_pcm_close(pcm);
+            pcm = nullptr;
+        }
+        std::string plug_dev = "plug" + dev;
+        pcm = open_alsa_pcm(plug_dev, SND_PCM_STREAM_CAPTURE,
+                            static_cast<unsigned int>(hw_ch), kHop, periods,
+                            &actual_rate, &actual_ch, false);
+        if (pcm) {
+            std::cerr << "[ALSA] cam" << (cam_idx + 1) << " using " << plug_dev
+                      << " locked to ch=" << actual_ch << " at " << actual_rate << " Hz\n";
+        }
+    } else if (!pcm) {
+        // Retry once non-quietly for clear error log
+        pcm = open_alsa_pcm(dev, SND_PCM_STREAM_CAPTURE,
+                            static_cast<unsigned int>(hw_ch), kHop, periods,
+                            &actual_rate, &actual_ch, false);
+    }
+
     if (!pcm) {
-        g_running.store(false);
+        if (cam_idx == 0) {
+            g_running.store(false);
+        } else {
+            std::cerr << "[ALSA] cam" << (cam_idx + 1) << " disabled (open failed)\n";
+        }
         return;
     }
-    std::array<int16_t, kHop * 2> raw{};
-    StereoHop hop{};
+
+    const int nch = std::clamp(static_cast<int>(actual_ch), 1, kMaxMicsPerCam);
+    ctrl.cam[cam_idx].channels.store(nch);
+
+    std::vector<int16_t> raw(static_cast<size_t>(kHop) * static_cast<size_t>(nch), 0);
+    CamHop hop{};
+    hop.channels = nch;
     constexpr float kScale = 1.0f / 32768.0f;
 
     while (g_running.load()) {
         snd_pcm_sframes_t got = snd_pcm_readi(pcm, raw.data(), kHop);
         if (got == -EPIPE) {
-            xrun_ctr.fetch_add(1);
+            ctrl.cam[cam_idx].xruns.fetch_add(1);
             snd_pcm_prepare(pcm);
             continue;
         } else if (got < 0) {
@@ -451,8 +665,9 @@ void capture_thread_fn(const std::string& dev, unsigned int periods,
         }
         if (got == kHop) {
             for (int i = 0; i < kHop; ++i) {
-                hop.l[i] = static_cast<float>(raw[2 * i]) * kScale;
-                hop.r[i] = static_cast<float>(raw[2 * i + 1]) * kScale;
+                for (int c = 0; c < nch; ++c) {
+                    hop.ch[c][i] = static_cast<float>(raw[static_cast<size_t>(i) * nch + c]) * kScale;
+                }
             }
             ring.push(hop);
         }
@@ -521,14 +736,17 @@ private:
     uint32_t data_bytes_ = 0;
 };
 
-bool read_wav_stereo(const std::string& path, std::vector<StereoHop>& hops) {
+bool read_wav_multich(const std::string& path, std::vector<CamHop>& hops, int& out_channels) {
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) return false;
     char hdr[12];
     ifs.read(hdr, 12);
-    if (std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WAVE", 4) != 0) return false;
+    if (!ifs || std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WAVE", 4) != 0) return false;
 
+    uint16_t audio_fmt = 0;
     uint16_t channels = 0;
+    uint32_t wav_fs = 0;
+    uint16_t bits = 0;
     uint32_t data_size = 0;
     while (ifs) {
         char cid[4];
@@ -536,37 +754,101 @@ bool read_wav_stereo(const std::string& path, std::vector<StereoHop>& hops) {
         ifs.read(cid, 4);
         ifs.read(reinterpret_cast<char*>(&csz), 4);
         if (!ifs) break;
-        if (std::memcmp(cid, "fmt ", 4) == 0) {
-            uint16_t fmt = 0;
-            ifs.read(reinterpret_cast<char*>(&fmt), 2);
+        if (std::memcmp(cid, "fmt ", 4) == 0 && csz >= 16) {
+            uint32_t byte_rate = 0;
+            uint16_t block_align = 0;
+            ifs.read(reinterpret_cast<char*>(&audio_fmt), 2);
             ifs.read(reinterpret_cast<char*>(&channels), 2);
-            ifs.seekg(static_cast<std::streamoff>(csz - 4), std::ios::cur);
+            ifs.read(reinterpret_cast<char*>(&wav_fs), 4);
+            ifs.read(reinterpret_cast<char*>(&byte_rate), 4);
+            ifs.read(reinterpret_cast<char*>(&block_align), 2);
+            ifs.read(reinterpret_cast<char*>(&bits), 2);
+            uint32_t rem = (csz > 16) ? (csz - 16) : 0;
+            if (csz & 1u) rem += 1;
+            if (rem > 0) ifs.seekg(static_cast<std::streamoff>(rem), std::ios::cur);
         } else if (std::memcmp(cid, "data", 4) == 0) {
             data_size = csz;
             break;
         } else {
-            ifs.seekg(static_cast<std::streamoff>(csz), std::ios::cur);
+            uint32_t skip = csz + (csz & 1u);
+            ifs.seekg(static_cast<std::streamoff>(skip), std::ios::cur);
         }
     }
-    if (channels != 2 || data_size == 0) return false;
-    size_t n_frames = data_size / 4;
-    std::vector<int16_t> raw(n_frames * 2);
-    ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(n_frames * 4));
 
-    size_t n_hops = n_frames / kHop;
-    hops.resize(n_hops);
+    if (channels < 1 || channels > kMaxMicsPerCam || wav_fs == 0 || data_size == 0 || bits != 16) {
+        return false;
+    }
+    if (audio_fmt != 1 && audio_fmt != 0xFFFEu) {
+        return false;
+    }
+
+    size_t frame_bytes = static_cast<size_t>(channels) * 2;
+    size_t n_frames = data_size / frame_bytes;
+    if (n_frames < static_cast<size_t>(kHop)) return false;
+
+    std::vector<int16_t> raw(n_frames * channels);
+    ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(n_frames * frame_bytes));
+    size_t bytes_got = static_cast<size_t>(ifs.gcount());
+    n_frames = std::min(n_frames, bytes_got / frame_bytes);
+
     constexpr float kScale = 1.0f / 32768.0f;
+    out_channels = static_cast<int>(channels);
+
+    if (wav_fs == static_cast<uint32_t>(kFs)) {
+        size_t n_hops = n_frames / kHop;
+        hops.assign(n_hops, CamHop{});
+        for (size_t h = 0; h < n_hops; ++h) {
+            hops[h].channels = out_channels;
+            for (int i = 0; i < kHop; ++i) {
+                size_t base = (h * kHop + static_cast<size_t>(i)) * channels;
+                for (int c = 0; c < out_channels; ++c) {
+                    hops[h].ch[c][i] = static_cast<float>(raw[base + static_cast<size_t>(c)]) * kScale;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Linearly resample heterogenous sample rates (e.g. 16 / 44.1 / 48 kHz) to 32 kHz
+    double step = static_cast<double>(wav_fs) / static_cast<double>(kFs);
+    size_t out_frames = static_cast<size_t>(std::llround(static_cast<double>(n_frames) / step));
+    size_t n_hops = out_frames / kHop;
+    hops.assign(n_hops, CamHop{});
     for (size_t h = 0; h < n_hops; ++h) {
+        hops[h].channels = out_channels;
         for (int i = 0; i < kHop; ++i) {
-            size_t idx = (h * kHop + i) * 2;
-            hops[h].l[i] = static_cast<float>(raw[idx]) * kScale;
-            hops[h].r[i] = static_cast<float>(raw[idx + 1]) * kScale;
+            double src = static_cast<double>(h * kHop + static_cast<size_t>(i)) * step;
+            size_t idx0 = static_cast<size_t>(src);
+            if (idx0 >= n_frames) idx0 = n_frames - 1;
+            size_t idx1 = std::min(idx0 + 1, n_frames - 1);
+            float frac = static_cast<float>(src - static_cast<double>(idx0));
+            for (int c = 0; c < out_channels; ++c) {
+                float s0 = static_cast<float>(raw[idx0 * channels + static_cast<size_t>(c)]) * kScale;
+                float s1 = static_cast<float>(raw[idx1 * channels + static_cast<size_t>(c)]) * kScale;
+                hops[h].ch[c][i] = s0 + (s1 - s0) * frac;
+            }
         }
     }
+    std::cerr << "[WAV] Resampled " << path << " " << wav_fs << " -> " << kFs
+              << " Hz (" << out_channels << " ch)\n";
     return true;
 }
 
 // ---------- UDP control server ----------
+bool parse_angle_token(const std::string& tok, float& out_deg, bool& out_active) {
+    std::string low = to_lower_copy(tok);
+    if (low == "off" || low == "nan" || low == "none" || low == "-") {
+        out_deg = 0.0f;
+        out_active = false;
+        return true;
+    }
+    float d = 0.0f;
+    if (!parse_float_token(tok.c_str(), d)) return false;
+    out_deg = std::clamp(d, -90.0f, 90.0f);
+    out_active = true;
+    return true;
+}
+
 void udp_control_thread_fn(int port, ControlState& ctrl) {
     int sock = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) {
@@ -588,9 +870,9 @@ void udp_control_thread_fn(int port, ControlState& ctrl) {
         return;
     }
     std::cerr << "[UDP] Listening on 127.0.0.1:" << port
-              << " (DEG <d1> [d2], MODE <bypass|b2a|srp|b6|bloch|bloch_sep>, FLOOR <f>, CAL <g1_db> <g2_db> <o1_us> <o2_us>, STATUS)\n";
+              << " (DEG <d1|off> [d2 ... dN], PRIMARY <1..N|auto>, MODE <...>, FLOOR <f>, CAL ..., CALCAM ..., STATUS)\n";
 
-    char buf[256];
+    char buf[512];
     while (g_running.load()) {
         sockaddr_in peer{};
         socklen_t peer_len = sizeof(peer);
@@ -605,16 +887,57 @@ void udp_control_thread_fn(int port, ControlState& ctrl) {
         std::string reply = "OK\n";
 
         if (cmd == "DEG") {
-            float d1 = 0.0f, d2 = 0.0f;
-            if (iss >> d1) {
-                if (!(iss >> d2)) d2 = d1;
-                d1 = std::clamp(d1, -90.0f, 90.0f);
-                d2 = std::clamp(d2, -90.0f, 90.0f);
-                ctrl.deg_cam1.store(d1);
-                ctrl.deg_cam2.store(d2);
-                reply = "OK DEG " + std::to_string(d1) + " " + std::to_string(d2) + "\n";
+            std::vector<std::string> toks;
+            std::string tok;
+            while (iss >> tok) toks.push_back(tok);
+            if (toks.empty()) {
+                reply = "ERR usage: DEG <deg1|off> [deg2 ... degN]\n";
+            } else if (toks.size() == 1) {
+                float d = 0.0f;
+                bool act = true;
+                if (parse_angle_token(toks[0], d, act)) {
+                    for (int c = 0; c < kMaxCams; ++c) {
+                        ctrl.cam[c].deg.store(d);
+                        ctrl.cam[c].angle_active.store(act);
+                    }
+                    reply = "OK DEG " + (act ? std::to_string(d) : std::string("off")) + "\n";
+                } else {
+                    reply = "ERR invalid angle\n";
+                }
             } else {
-                reply = "ERR usage: DEG <deg1> [deg2]\n";
+                std::ostringstream ok_s;
+                ok_s << "OK DEG";
+                bool err = false;
+                for (size_t c = 0; c < toks.size() && c < static_cast<size_t>(kMaxCams); ++c) {
+                    float d = 0.0f;
+                    bool act = true;
+                    if (!parse_angle_token(toks[c], d, act)) {
+                        err = true;
+                        break;
+                    }
+                    ctrl.cam[c].deg.store(d);
+                    ctrl.cam[c].angle_active.store(act);
+                    ok_s << " " << (act ? std::to_string(d) : std::string("off"));
+                }
+                reply = err ? "ERR invalid angle in list\n" : (ok_s.str() + "\n");
+            }
+        } else if (cmd == "PRIMARY") {
+            std::string p;
+            iss >> p;
+            std::string low = to_lower_copy(p);
+            if (low == "auto") {
+                ctrl.primary_cam.store(-1);
+                reply = "OK PRIMARY auto\n";
+            } else {
+                char* endp = nullptr;
+                long idx = std::strtol(p.c_str(), &endp, 10);
+                int nc = std::max(1, ctrl.num_cams.load());
+                if (endp != p.c_str() && *endp == '\0' && idx >= 1 && idx <= nc) {
+                    ctrl.primary_cam.store(static_cast<int>(idx - 1));
+                    reply = "OK PRIMARY " + std::to_string(idx) + "\n";
+                } else {
+                    reply = "ERR usage: PRIMARY <1..N|auto>\n";
+                }
             }
         } else if (cmd == "MODE") {
             std::string m;
@@ -635,26 +958,59 @@ void udp_control_thread_fn(int port, ControlState& ctrl) {
         } else if (cmd == "CAL") {
             float g1_db = 0.0f, g2_db = 0.0f, o1_us = 0.0f, o2_us = 0.0f;
             if (iss >> g1_db >> g2_db >> o1_us >> o2_us) {
-                // g_db = FR/FL in dB (negative if FR quieter); multiply FR by 10^(-g_db/20)
-                ctrl.cam1_r_inv_gain.store(std::pow(10.0f, -g1_db / 20.0f));
-                ctrl.cam2_r_inv_gain.store(std::pow(10.0f, -g2_db / 20.0f));
-                ctrl.cam1_offset_s.store(o1_us * 1e-6f);
-                ctrl.cam2_offset_s.store(o2_us * 1e-6f);
+                ctrl.cam[0].r_inv_gain.store(std::pow(10.0f, -g1_db / 20.0f));
+                ctrl.cam[1].r_inv_gain.store(std::pow(10.0f, -g2_db / 20.0f));
+                ctrl.cam[0].offset_s.store(o1_us * 1e-6f);
+                ctrl.cam[1].offset_s.store(o2_us * 1e-6f);
+                ctrl.cam[0].cal_overridden = true;
+                ctrl.cam[1].cal_overridden = true;
                 ctrl.cal_version.fetch_add(1);
             } else {
                 reply = "ERR usage: CAL <fr_over_fl_1_db> <fr_over_fl_2_db> <o1_us> <o2_us>\n";
             }
+        } else if (cmd == "CALCAM") {
+            int idx_1b = 0;
+            float g_db = 0.0f, o_us = 0.0f;
+            if ((iss >> idx_1b >> g_db >> o_us) && idx_1b >= 1 && idx_1b <= kMaxCams) {
+                size_t ci = static_cast<size_t>(idx_1b - 1);
+                ctrl.cam[ci].r_inv_gain.store(std::pow(10.0f, -g_db / 20.0f));
+                ctrl.cam[ci].offset_s.store(o_us * 1e-6f);
+                float d_m = 0.0f, srp_ref = 0.0f, trim_db = 0.0f;
+                if (iss >> d_m) ctrl.cam[ci].d_m.store(std::max(0.005f, d_m));
+                if (iss >> srp_ref) ctrl.cam[ci].srp_ref.store(std::max(0.10f, srp_ref));
+                if (iss >> trim_db) ctrl.cam[ci].level_trim.store(std::pow(10.0f, trim_db / 20.0f));
+                ctrl.cam[ci].cal_overridden = true;
+                ctrl.cal_version.fetch_add(1);
+            } else {
+                reply = "ERR usage: CALCAM <1..N> <g_db> <o_us> [d_m] [srp_ref] [trim_db]\n";
+            }
         } else if (cmd == "STATUS") {
+            int nc = std::clamp(ctrl.num_cams.load(), 1, kMaxCams);
             std::ostringstream oss;
-            oss << "deg1=" << ctrl.deg_cam1.load()
-                << " deg2=" << ctrl.deg_cam2.load()
-                << " mode=" << ctrl.mode.load()
+            oss << "cams=" << nc
+                << " primary=" << (ctrl.active_primary.load() + 1)
+                << " deg1=" << (ctrl.cam[0].angle_active.load() ? std::to_string(ctrl.cam[0].deg.load()) : "off")
+                << " deg2=" << (ctrl.cam[1].angle_active.load() ? std::to_string(ctrl.cam[1].deg.load()) : "off")
+                << " degs=";
+            for (int c = 0; c < nc; ++c) {
+                if (c > 0) oss << ",";
+                oss << (ctrl.cam[c].angle_active.load() ? std::to_string(ctrl.cam[c].deg.load()) : "off");
+            }
+            oss << " ch=";
+            for (int c = 0; c < nc; ++c) {
+                if (c > 0) oss << ",";
+                oss << ctrl.cam[c].channels.load();
+            }
+            oss << " mode=" << ctrl.mode.load()
                 << " mask=" << ctrl.last_mask.load()
                 << " rms_dbfs=" << ctrl.last_rms_dbfs.load()
                 << " hop_us=" << ctrl.last_hop_us.load()
                 << " hops=" << ctrl.hops_processed.load()
-                << " xruns=" << ctrl.xruns_cam1.load() << "/" << ctrl.xruns_cam2.load()
-                << "/" << ctrl.xruns_out.load() << "\n";
+                << " xruns=";
+            for (int c = 0; c < nc; ++c) {
+                oss << ctrl.cam[c].xruns.load() << "/";
+            }
+            oss << ctrl.xruns_out.load() << "\n";
             reply = oss.str();
         } else {
             reply = "ERR unknown command\n";
@@ -712,187 +1068,280 @@ public:
         uint32_t ver = ctrl.cal_version.load();
         if (ver == built_cal_ver_) return;
         built_cal_ver_ = ver;
-        const float d1 = ctrl.d_cam1_m.load();
-        const float d2 = ctrl.d_cam2_m.load();
-        const float o1 = ctrl.cam1_offset_s.load();
-        const float o2 = ctrl.cam2_offset_s.load();
-        for (int g = 0; g < kGridN; ++g) {
-            float s = std::sin(grid_deg_[g] * kPi / 180.0f);
-            float t1 = (d1 / kSoundSpeed) * s + o1;
-            float t2 = (d2 / kSoundSpeed) * s + o2;
-            for (int b = 0; b < kSrpBins; ++b) {
-                float f = freqs_[kSrpLo + b];
-                float p1 = -2.0f * kPi * f * t1;
-                float p2 = -2.0f * kPi * f * t2;
-                grid_e1_[g][b] = {std::cos(p1), std::sin(p1)};
-                grid_e2_[g][b] = {std::cos(p2), std::sin(p2)};
-            }
-        }
         constexpr float kInvGrid = 1.0f / static_cast<float>(kGridN);
-        for (int b = 0; b < kSrpBins; ++b) {
-            std::complex<float> s1{0.0f, 0.0f}, s2{0.0f, 0.0f};
+        for (int c = 0; c < kMaxCams; ++c) {
+            const float d_c = ctrl.cam[c].d_m.load();
+            const float o_c = ctrl.cam[c].offset_s.load();
             for (int g = 0; g < kGridN; ++g) {
-                s1 += grid_e1_[g][b];
-                s2 += grid_e2_[g][b];
+                float s = std::sin(grid_deg_[g] * kPi / 180.0f);
+                float t_c = (d_c / kSoundSpeed) * s + o_c;
+                for (int b = 0; b < kSrpBins; ++b) {
+                    float f = freqs_[kSrpLo + b];
+                    float p = -2.0f * kPi * f * t_c;
+                    cams_[c].grid_e[g][b] = {std::cos(p), std::sin(p)};
+                }
             }
-            grid_u1_d_[b] = std::conj(s1 * kInvGrid);
-            grid_u2_d_[b] = std::conj(s2 * kInvGrid);
+            for (int b = 0; b < kSrpBins; ++b) {
+                std::complex<float> sum{0.0f, 0.0f};
+                for (int g = 0; g < kGridN; ++g) {
+                    sum += cams_[c].grid_e[g][b];
+                }
+                cams_[c].grid_u_d[b] = std::conj(sum * kInvGrid);
+            }
         }
     }
 
-    void process_hop(const StereoHop& c1, const StereoHop& c2, bool has_c2,
+    void process_hop(const CamHop* hops, const bool* has_cam, int num_cams,
                      ControlState& ctrl, std::array<float, kHop>& out_hop) {
         auto t0 = std::chrono::steady_clock::now();
         rebuild_grid_if_needed(ctrl);
 
-        shift_and_append(in_c1_l_, c1.l);
-        shift_and_append(in_c1_r_, c1.r);
-        if (has_c2) {
-            shift_and_append(in_c2_l_, c2.l);
-            shift_and_append(in_c2_r_, c2.r);
+        const int nc = std::clamp(num_cams, 1, kMaxCams);
+        bool active[kMaxCams]{};
+        bool directional[kMaxCams]{};
+        int active_idxs[kMaxCams]{};
+        int dir_idxs[kMaxCams]{};
+        int num_active = 0;
+        int num_dir = 0;
+
+        for (int c = 0; c < nc; ++c) {
+            if (has_cam[c] && hops[c].channels >= 1) {
+                active[c] = true;
+                active_idxs[num_active++] = c;
+                if (hops[c].channels >= 2 && ctrl.cam[c].angle_active.load()) {
+                    directional[c] = true;
+                    dir_idxs[num_dir++] = c;
+                }
+            }
         }
 
-        // Smooth angle tracking (snap on first hop, then max 0.8 deg per 2 ms hop -> 400 deg/s)
-        if (!deg_initialized_) {
-            smooth_deg1_ = ctrl.deg_cam1.load();
-            smooth_deg2_ = ctrl.deg_cam2.load();
-            deg_initialized_ = true;
+        if (num_active == 0) {
+            out_hop.fill(0.0f);
+            update_telemetry(out_hop, 0.0f, t0, ctrl);
+            return;
+        }
+
+        // Select primary output camera (preserve cam2 default when 2 stereo cams are present)
+        int req_prim = ctrl.primary_cam.load();
+        int prim = -1;
+        if (req_prim >= 0 && req_prim < nc && active[req_prim]) {
+            prim = req_prim;
+        } else if (nc == 2 && active[1] && hops[1].channels >= 2) {
+            prim = 1;
+        } else if (num_dir > 0) {
+            prim = (directional[1]) ? 1 : dir_idxs[0];
         } else {
-            smooth_deg1_ = slew_limit(smooth_deg1_, ctrl.deg_cam1.load(), 0.8f);
-            smooth_deg2_ = slew_limit(smooth_deg2_, ctrl.deg_cam2.load(), 0.8f);
+            for (int i = 0; i < num_active; ++i) {
+                int c = active_idxs[i];
+                if (hops[c].channels >= 2) {
+                    prim = c;
+                    break;
+                }
+            }
+            if (prim < 0) prim = active_idxs[0];
+        }
+        ctrl.active_primary.store(prim);
+
+        if (cur_prim_ >= 0 && cur_prim_ != prim && active[cur_prim_]) {
+            xfade_from_prim_ = cur_prim_;
+            xfade_rem_ = 8;
+        }
+        cur_prim_ = prim;
+
+        // Shift buffers and slew-limit target angle per active camera
+        for (int ai = 0; ai < num_active; ++ai) {
+            int c = active_idxs[ai];
+            int ch_l = std::clamp(ctrl.cam[c].ch_l.load(), 0, hops[c].channels - 1);
+            shift_and_append(cams_[c].in_buf[0], hops[c].ch[ch_l]);
+            if (hops[c].channels >= 2) {
+                int ch_r = std::clamp(ctrl.cam[c].ch_r.load(), 0, hops[c].channels - 1);
+                shift_and_append(cams_[c].in_buf[1], hops[c].ch[ch_r]);
+            }
+            float tgt = ctrl.cam[c].deg.load();
+            if (!cams_[c].deg_init) {
+                cams_[c].smooth_deg = tgt;
+                cams_[c].deg_init = true;
+            } else {
+                cams_[c].smooth_deg = slew_limit(cams_[c].smooth_deg, tgt, 0.8f);
+            }
         }
 
         auto mode = static_cast<SteerMode>(ctrl.mode.load());
-        if ((mode == SteerMode::kBloch || mode == SteerMode::kBlochSep) &&
-            (cal_ == nullptr || !cal_->valid)) {
-            if (!warned_missing_cal_) {
-                std::cerr << "[BLOCH] Warning: --cal-file not loaded; falling back to mode=srp\n";
-                warned_missing_cal_ = true;
-            }
-            mode = SteerMode::kSrp;
-        }
-        const bool is_bloch = (mode == SteerMode::kBloch || mode == SteerMode::kBlochSep);
-        const float floor_g = ctrl.floor_overridden.load()
-            ? ctrl.floor_gain.load()
-            : (is_bloch ? 0.025f : ctrl.floor_gain.load());
-
         if (mode == SteerMode::kBypass) {
-            out_hop = has_c2 ? c2.l : c1.l;
+            int ch_l_p = std::clamp(ctrl.cam[prim].ch_l.load(), 0, hops[prim].channels - 1);
+            out_hop = hops[prim].ch[ch_l_p];
             update_telemetry(out_hop, 1.0f, t0, ctrl);
             return;
         }
 
-        // Window and FFT all active channels
-        window_to_fft(in_c1_l_, X1L_);
-        window_to_fft(in_c1_r_, X1R_);
-        fft_.transform(X1L_, false);
-        fft_.transform(X1R_, false);
-        if (has_c2) {
-            window_to_fft(in_c2_l_, X2L_);
-            window_to_fft(in_c2_r_, X2R_);
-            fft_.transform(X2L_, false);
-            fft_.transform(X2R_, false);
+        // Window and FFT all active channels + track 300-4000 Hz speech-band power for ILD
+        for (int ai = 0; ai < num_active; ++ai) {
+            int c = active_idxs[ai];
+            window_to_fft(cams_[c].in_buf[0], cams_[c].X[0]);
+            fft_.transform(cams_[c].X[0], false);
+            if (hops[c].channels >= 2) {
+                window_to_fft(cams_[c].in_buf[1], cams_[c].X[1]);
+                fft_.transform(cams_[c].X[1], false);
+            }
+            float trim = ctrl.cam[c].level_trim.load();
+            float p_inst = 0.0f;
+            for (int k = 5; k <= kSrpHi; ++k) p_inst += std::norm(cams_[c].X[0][k]);
+            p_inst = (p_inst / static_cast<float>(kSrpHi - 5 + 1)) * (trim * trim);
+            cams_[c].ema_pwr = 0.08f * p_inst + 0.92f * cams_[c].ema_pwr;
         }
 
-        const float d1 = ctrl.d_cam1_m.load();
-        const float d2 = ctrl.d_cam2_m.load();
-        const float o1 = ctrl.cam1_offset_s.load();
-        const float o2 = ctrl.cam2_offset_s.load();
-        const float g1_inv = ctrl.cam1_r_inv_gain.load();
-        const float g2_inv = ctrl.cam2_r_inv_gain.load();
-        const float ref1 = std::max(0.15f, ctrl.srp_ref1.load());
-        const float ref2 = std::max(0.15f, ctrl.srp_ref2.load());
-        const bool use_cal_bins = (cal_ != nullptr && cal_->valid);
-
-        const float tau1 = (d1 / kSoundSpeed) * std::sin(smooth_deg1_ * kPi / 180.0f) + o1;
-        const float tau2 = (d2 / kSoundSpeed) * std::sin(smooth_deg2_ * kPi / 180.0f) + o2;
-
-        // Update 1000-4000 Hz smoothed cross-spectra (causal 25 ms EMA, alpha=0.08 at 2 ms hop)
-        constexpr float kAlphaC = 0.08f;
-        std::array<std::complex<float>, kSrpBins> U1{}, U2{};
-        for (int b = 0; b < kSrpBins; ++b) {
-            int k = kSrpLo + b;
-            float g1_k = use_cal_bins ? cal_->g1_inv[k] : g1_inv;
-            auto c1_inst = (X1R_[k] * g1_k) * std::conj(X1L_[k]);
-            ema_c1_[b] = kAlphaC * c1_inst + (1.0f - kAlphaC) * ema_c1_[b];
-            float n1 = std::abs(ema_c1_[b]) + 1e-12f;
-            U1[b] = ema_c1_[b] / n1;
-
-            if (has_c2) {
-                float g2_k = use_cal_bins ? cal_->g2_inv[k] : g2_inv;
-                auto c2_inst = (X2R_[k] * g2_k) * std::conj(X2L_[k]);
-                ema_c2_[b] = kAlphaC * c2_inst + (1.0f - kAlphaC) * ema_c2_[b];
-                float n2 = std::abs(ema_c2_[b]) + 1e-12f;
-                U2[b] = ema_c2_[b] / n2;
+        // Check active Bloch calibration coverage among directional cameras
+        int bloch_idxs[kMaxCams]{};
+        int num_bloch = 0;
+        if (mode == SteerMode::kBloch || mode == SteerMode::kBlochSep) {
+            if (cal_ != nullptr && cal_->valid) {
+                for (int di = 0; di < num_dir; ++di) {
+                    int c = dir_idxs[di];
+                    if (c < static_cast<int>(cal_->cams.size()) && cal_->cams[c].valid) {
+                        bloch_idxs[num_bloch++] = c;
+                    }
+                }
             }
+            if (num_bloch == 0) {
+                if (!warned_missing_cal_) {
+                    std::cerr << "[BLOCH] Warning: no calibrated tables for active directional cameras; falling back to mode=srp\n";
+                    warned_missing_cal_ = true;
+                }
+                mode = SteerMode::kSrp;
+            }
+        }
+
+        const bool is_bloch = (mode == SteerMode::kBloch || mode == SteerMode::kBlochSep);
+        const float floor_g = ctrl.floor_overridden.load()
+            ? ctrl.floor_gain.load()
+            : (is_bloch ? 0.025f : ctrl.floor_gain.load());
+        const bool has_cal_root = (cal_ != nullptr && cal_->valid);
+
+        // Compute 1000-4000 Hz normalized cross-spectra for directional cameras
+        constexpr float kAlphaC = 0.08f;
+        std::array<std::array<std::complex<float>, kSrpBins>, kMaxCams> U{};
+        for (int di = 0; di < num_dir; ++di) {
+            int c = dir_idxs[di];
+            const bool cal_k = (has_cal_root && c < static_cast<int>(cal_->cams.size()) && cal_->cams[c].valid);
+            const float g_flat = ctrl.cam[c].r_inv_gain.load();
+            for (int b = 0; b < kSrpBins; ++b) {
+                int k = kSrpLo + b;
+                float gk = cal_k ? cal_->cams[c].g_inv[k] : g_flat;
+                auto c_inst = (cams_[c].X[1][k] * gk) * std::conj(cams_[c].X[0][k]);
+                cams_[c].ema_c[b] = kAlphaC * c_inst + (1.0f - kAlphaC) * cams_[c].ema_c[b];
+                float mag = std::abs(cams_[c].ema_c[b]) + 1e-12f;
+                U[c][b] = cams_[c].ema_c[b] / mag;
+            }
+        }
+
+        float ild_adj = 0.0f;
+        const float ild_w = ctrl.ild_weight.load();
+        if (ild_w > 0.0f && num_active >= 2) {
+            float p_tgt = cams_[prim].ema_pwr;
+            float p_other = 0.0f;
+            for (int ai = 0; ai < num_active; ++ai) {
+                int ac = active_idxs[ai];
+                if (ac != prim && cams_[ac].ema_pwr > p_other) p_other = cams_[ac].ema_pwr;
+            }
+            float ild_db = std::clamp(10.0f * std::log10((p_tgt + 1e-12f) / (p_other + 1e-12f)), -18.0f, 18.0f);
+            ild_adj = ild_w * (ild_db / 12.0f);
         }
 
         std::array<float, kBins> mask{};
         mask.fill(1.0f);
 
-        if (is_bloch) {
-            // Stage 1: Diffuse-debiased 1-4 kHz Dual-Cam SRP-PHAT
-            std::array<std::complex<float>, kSrpBins> U1_d{}, U2_d{};
-            for (int b = 0; b < kSrpBins; ++b) {
-                U1_d[b] = U1[b] - 0.22f * grid_u1_d_[b];
-                if (has_c2) U2_d[b] = U2[b] - 0.22f * grid_u2_d_[b];
+        if (num_dir == 0) {
+            // Mono-only fallback: competitive inter-camera ILD gate favoring primary camera
+            if (num_active >= 2) {
+                float p_tgt = cams_[prim].ema_pwr;
+                float p_other = 0.0f;
+                for (int ai = 0; ai < num_active; ++ai) {
+                    int ac = active_idxs[ai];
+                    if (ac != prim && cams_[ac].ema_pwr > p_other) p_other = cams_[ac].ema_pwr;
+                }
+                float ild_db = 10.0f * std::log10((p_tgt + 1e-12f) / (p_other + 1e-12f));
+                float g_raw = std::clamp(1.0f / (1.0f + std::exp(-0.75f * (ild_db + 2.0f))), floor_g, 1.0f);
+                ema_frame_g_ = 0.14f * g_raw + 0.86f * ema_frame_g_;
+                mask.fill(std::clamp(ema_frame_g_, floor_g, 1.0f));
+            } else {
+                ema_frame_g_ = 1.0f;
+                mask.fill(1.0f);
             }
-
-            float p1_in = -1.0f, p1_out = -1.0f;
-            float p2_in = -1.0f, p2_out = -1.0f;
+        } else if (is_bloch) {
+            // Stage 1: Diffuse-debiased 1-4 kHz N-Cam SRP-PHAT
             constexpr float kInvBins = 1.0f / static_cast<float>(kSrpBins);
-            const float d1_srp = std::clamp(smooth_deg1_, -45.0f, 45.0f);
-            const float d2_srp = std::clamp(smooth_deg2_, -45.0f, 45.0f);
+            float sum_ema_m = 0.0f;
+            float min_ema_m = 1e9f;
+            float sum_p_out_norm = 0.0f;
 
-            for (int g = 0; g < kGridN; ++g) {
-                float d_ang1 = std::fabs(grid_deg_[g] - d1_srp);
-                bool in1 = (d_ang1 <= 6.0f);
-                bool out1 = (d_ang1 >= 16.0f);
-                if (in1 || out1) {
-                    float acc1 = 0.0f;
-                    for (int b = 0; b < kSrpBins; ++b) {
-                        acc1 += U1_d[b].real() * grid_e1_[g][b].real() - U1_d[b].imag() * grid_e1_[g][b].imag();
-                    }
-                    acc1 *= kInvBins;
-                    if (in1 && acc1 > p1_in) p1_in = acc1;
-                    if (out1 && acc1 > p1_out) p1_out = acc1;
+            for (int di = 0; di < num_dir; ++di) {
+                int c = dir_idxs[di];
+                std::array<std::complex<float>, kSrpBins> U_d{};
+                for (int b = 0; b < kSrpBins; ++b) {
+                    U_d[b] = U[c][b] - 0.22f * cams_[c].grid_u_d[b];
                 }
-                if (has_c2) {
-                    float d_ang2 = std::fabs(grid_deg_[g] - d2_srp);
-                    bool in2 = (d_ang2 <= 6.0f);
-                    bool out2 = (d_ang2 >= 16.0f);
-                    if (in2 || out2) {
-                        float acc2 = 0.0f;
+                float p_in = -1.0f, p_out = -1.0f;
+                float d_srp = std::clamp(cams_[c].smooth_deg, -45.0f, 45.0f);
+                for (int g = 0; g < kGridN; ++g) {
+                    float d_ang = std::fabs(grid_deg_[g] - d_srp);
+                    bool is_in = (d_ang <= 6.0f);
+                    bool is_out = (d_ang >= 16.0f);
+                    if (is_in || is_out) {
+                        float acc = 0.0f;
                         for (int b = 0; b < kSrpBins; ++b) {
-                            acc2 += U2_d[b].real() * grid_e2_[g][b].real() - U2_d[b].imag() * grid_e2_[g][b].imag();
+                            acc += U_d[b].real() * cams_[c].grid_e[g][b].real() -
+                                   U_d[b].imag() * cams_[c].grid_e[g][b].imag();
                         }
-                        acc2 *= kInvBins;
-                        if (in2 && acc2 > p2_in) p2_in = acc2;
-                        if (out2 && acc2 > p2_out) p2_out = acc2;
+                        acc *= kInvBins;
+                        if (is_in && acc > p_in) p_in = acc;
+                        if (is_out && acc > p_out) p_out = acc;
                     }
                 }
+                float ref_c = std::max(0.15f, ctrl.cam[c].srp_ref.load());
+                cams_[c].ema_m = 0.08f * ((p_in - p_out) / ref_c) + 0.92f * cams_[c].ema_m;
+                sum_ema_m += cams_[c].ema_m;
+                if (cams_[c].ema_m < min_ema_m) min_ema_m = cams_[c].ema_m;
+                sum_p_out_norm += (p_out / ref_c);
             }
 
-            ema_m1_ = 0.08f * ((p1_in - p1_out) / ref1) + 0.92f * ema_m1_;
-            float m2_cur = ema_m1_;
-            if (has_c2) {
-                ema_m2_ = 0.08f * ((p2_in - p2_out) / ref2) + 0.92f * ema_m2_;
-                m2_cur = ema_m2_;
-            }
-            float sc_srp = 0.58f * 0.5f * (ema_m1_ + m2_cur) + 0.42f * std::min(ema_m1_, m2_cur);
+            float mean_ema_m = sum_ema_m / static_cast<float>(num_dir);
+            float sc_srp = 0.58f * mean_ema_m + 0.42f * min_ema_m + ild_adj;
             float gate_inst = std::clamp(1.0f / (1.0f + std::exp(-8.5f * (sc_srp + 0.07f))), floor_g, 1.0f);
             ema_g_gate_ = 0.14f * gate_inst + 0.86f * ema_g_gate_;
             ema_frame_g_ = std::clamp(ema_g_gate_, floor_g, 1.0f);
 
             // Stage 2: Per-bin Stokes/Bloch-Sphere GLRT across 0..8000 Hz
+            float w_eff[kMaxCams]{};
+            float fb_eff[kMaxCams]{};
+            float af_eff[kMaxCams]{};
+            float as_eff[kMaxCams]{};
+            float sum_w = 0.0f;
+            const bool single_v1 = (cal_->version == 1 && num_bloch == 1);
+            for (int bi = 0; bi < num_bloch; ++bi) {
+                int c = bloch_idxs[bi];
+                const auto& cc = cal_->cams[c];
+                w_eff[bi] = single_v1 ? 1.0f : cc.weight;
+                fb_eff[bi] = single_v1 ? 0.45f : cc.fast_blend;
+                af_eff[bi] = single_v1 ? 0.24f : cc.alpha_fast;
+                as_eff[bi] = single_v1 ? 0.10f : cc.alpha_slow;
+                sum_w += w_eff[bi];
+            }
+            if (sum_w <= 1e-6f) {
+                for (int bi = 0; bi < num_bloch; ++bi) w_eff[bi] = 1.0f;
+                sum_w = static_cast<float>(num_bloch);
+            }
+
             std::array<bool, kBlochGrid> in_c{}, out_c{};
             bool any_in = false, any_out = false;
             int best_in_g = 0, best_out_g = 0;
             float min_dist = 1e9f, max_dist = -1.0f;
             for (int g = 0; g < kBlochGrid; ++g) {
-                float dist = has_c2
-                    ? ((0.35f * std::fabs(cal_->g_u1[g] - smooth_deg1_) + std::fabs(cal_->g_u2[g] - smooth_deg2_)) / 1.35f)
-                    : std::fabs(cal_->g_u1[g] - smooth_deg1_);
+                float d_acc = 0.0f;
+                for (int bi = 0; bi < num_bloch; ++bi) {
+                    int c = bloch_idxs[bi];
+                    d_acc += w_eff[bi] * std::fabs(cal_->cams[c].g_u[g] - cams_[c].smooth_deg);
+                }
+                float dist = d_acc / sum_w;
                 if (dist < min_dist) { min_dist = dist; best_in_g = g; }
                 if (dist > max_dist) { max_dist = dist; best_out_g = g; }
                 if (dist <= 6.5f) { in_c[g] = true; any_in = true; }
@@ -902,72 +1351,52 @@ public:
             if (!any_out) out_c[best_out_g] = true;
 
             for (int k = 0; k < kBlochKm; ++k) {
-                float p1l = std::norm(X1L_[k]);
-                float p1r = std::norm(X1R_[k]);
-                auto c1_b = X1R_[k] * std::conj(X1L_[k]);
-                if (has_c2) {
-                    bloch_p1s_l_[k] = 0.04f * p1l + 0.96f * bloch_p1s_l_[k];
-                    bloch_p1s_r_[k] = 0.04f * p1r + 0.96f * bloch_p1s_r_[k];
-                    bloch_c1s_[k] = 0.04f * c1_b + 0.96f * bloch_c1s_[k];
-                    float inv_s0_1 = 1.0f / (0.5f * (bloch_p1s_l_[k] + bloch_p1s_r_[k]) + 1e-18f);
-                    float z1[3] = {
-                        bloch_c1s_[k].real() * inv_s0_1,
-                        bloch_c1s_[k].imag() * inv_s0_1,
-                        0.5f * (bloch_p1s_r_[k] - bloch_p1s_l_[k]) * inv_s0_1
-                    };
+                for (int g = 0; g < kBlochGrid; ++g) {
+                    if (in_c[g] || out_c[g]) bloch_L_raw_[k][g] = 0.0f;
+                }
+            }
 
-                    float p2l = std::norm(X2L_[k]);
-                    float p2r = std::norm(X2R_[k]);
-                    auto c2_b = X2R_[k] * std::conj(X2L_[k]);
-                    bloch_p2f_l_[k] = 0.24f * p2l + 0.76f * bloch_p2f_l_[k];
-                    bloch_p2f_r_[k] = 0.24f * p2r + 0.76f * bloch_p2f_r_[k];
-                    bloch_c2f_[k] = 0.24f * c2_b + 0.76f * bloch_c2f_[k];
-                    float inv_s0_2f = 1.0f / (0.5f * (bloch_p2f_l_[k] + bloch_p2f_r_[k]) + 1e-18f);
+            for (int bi = 0; bi < num_bloch; ++bi) {
+                int c = bloch_idxs[bi];
+                const auto& cc = cal_->cams[c];
+                auto& cs = cams_[c];
+                const float w = w_eff[bi];
+                const float fb = fb_eff[bi];
+                const float af = af_eff[bi];
+                const float as = as_eff[bi];
+                for (int k = 0; k < kBlochKm; ++k) {
+                    float pl = std::norm(cs.X[0][k]);
+                    float pr = std::norm(cs.X[1][k]);
+                    auto cb = cs.X[1][k] * std::conj(cs.X[0][k]);
 
-                    bloch_p2s_l_[k] = 0.10f * p2l + 0.90f * bloch_p2s_l_[k];
-                    bloch_p2s_r_[k] = 0.10f * p2r + 0.90f * bloch_p2s_r_[k];
-                    bloch_c2s_[k] = 0.10f * c2_b + 0.90f * bloch_c2s_[k];
-                    float inv_s0_2s = 1.0f / (0.5f * (bloch_p2s_l_[k] + bloch_p2s_r_[k]) + 1e-18f);
+                    cs.ps_l[k] = as * pl + (1.0f - as) * cs.ps_l[k];
+                    cs.ps_r[k] = as * pr + (1.0f - as) * cs.ps_r[k];
+                    cs.cs[k] = as * cb + (1.0f - as) * cs.cs[k];
+                    float inv_s0s = 1.0f / (0.5f * (cs.ps_l[k] + cs.ps_r[k]) + 1e-18f);
 
-                    float z2[3] = {
-                        0.45f * (bloch_c2f_[k].real() * inv_s0_2f) + 0.55f * (bloch_c2s_[k].real() * inv_s0_2s),
-                        0.45f * (bloch_c2f_[k].imag() * inv_s0_2f) + 0.55f * (bloch_c2s_[k].imag() * inv_s0_2s),
-                        0.45f * (0.5f * (bloch_p2f_r_[k] - bloch_p2f_l_[k]) * inv_s0_2f) +
-                            0.55f * (0.5f * (bloch_p2s_r_[k] - bloch_p2s_l_[k]) * inv_s0_2s)
-                    };
-
-                    const auto& W1k = cal_->W1_kgc[k];
-                    const auto& c1k = cal_->c1_kg[k];
-                    const auto& W2k = cal_->W2_kgc[k];
-                    const auto& c2k = cal_->c2_kg[k];
-                    for (int g = 0; g < kBlochGrid; ++g) {
-                        if (!in_c[g] && !out_c[g]) continue;
-                        float l1 = z1[0] * W1k[g][0] + z1[1] * W1k[g][1] + z1[2] * W1k[g][2] - c1k[g];
-                        float l2 = z2[0] * W2k[g][0] + z2[1] * W2k[g][1] + z2[2] * W2k[g][2] - c2k[g];
-                        bloch_L_raw_[k][g] = 0.35f * l1 + l2;
+                    float z[3];
+                    if (fb > 0.0f) {
+                        cs.pf_l[k] = af * pl + (1.0f - af) * cs.pf_l[k];
+                        cs.pf_r[k] = af * pr + (1.0f - af) * cs.pf_r[k];
+                        cs.cf[k] = af * cb + (1.0f - af) * cs.cf[k];
+                        float inv_s0f = 1.0f / (0.5f * (cs.pf_l[k] + cs.pf_r[k]) + 1e-18f);
+                        float fs1 = 1.0f - fb;
+                        z[0] = fb * (cs.cf[k].real() * inv_s0f) + fs1 * (cs.cs[k].real() * inv_s0s);
+                        z[1] = fb * (cs.cf[k].imag() * inv_s0f) + fs1 * (cs.cs[k].imag() * inv_s0s);
+                        z[2] = fb * (0.5f * (cs.pf_r[k] - cs.pf_l[k]) * inv_s0f) +
+                               fs1 * (0.5f * (cs.ps_r[k] - cs.ps_l[k]) * inv_s0s);
+                    } else {
+                        z[0] = cs.cs[k].real() * inv_s0s;
+                        z[1] = cs.cs[k].imag() * inv_s0s;
+                        z[2] = 0.5f * (cs.ps_r[k] - cs.ps_l[k]) * inv_s0s;
                     }
-                } else {
-                    bloch_p2f_l_[k] = 0.24f * p1l + 0.76f * bloch_p2f_l_[k];
-                    bloch_p2f_r_[k] = 0.24f * p1r + 0.76f * bloch_p2f_r_[k];
-                    bloch_c2f_[k] = 0.24f * c1_b + 0.76f * bloch_c2f_[k];
-                    float inv_s0_1f = 1.0f / (0.5f * (bloch_p2f_l_[k] + bloch_p2f_r_[k]) + 1e-18f);
 
-                    bloch_p2s_l_[k] = 0.10f * p1l + 0.90f * bloch_p2s_l_[k];
-                    bloch_p2s_r_[k] = 0.10f * p1r + 0.90f * bloch_p2s_r_[k];
-                    bloch_c2s_[k] = 0.10f * c1_b + 0.90f * bloch_c2s_[k];
-                    float inv_s0_1s = 1.0f / (0.5f * (bloch_p2s_l_[k] + bloch_p2s_r_[k]) + 1e-18f);
-
-                    float z1[3] = {
-                        0.45f * (bloch_c2f_[k].real() * inv_s0_1f) + 0.55f * (bloch_c2s_[k].real() * inv_s0_1s),
-                        0.45f * (bloch_c2f_[k].imag() * inv_s0_1f) + 0.55f * (bloch_c2s_[k].imag() * inv_s0_1s),
-                        0.45f * (0.5f * (bloch_p2f_r_[k] - bloch_p2f_l_[k]) * inv_s0_1f) +
-                            0.55f * (0.5f * (bloch_p2s_r_[k] - bloch_p2s_l_[k]) * inv_s0_1s)
-                    };
-                    const auto& W1k = cal_->W1_kgc[k];
-                    const auto& c1k = cal_->c1_kg[k];
+                    const auto& Wk = cc.W_kgc[k];
+                    const auto& ck = cc.c_kg[k];
                     for (int g = 0; g < kBlochGrid; ++g) {
                         if (!in_c[g] && !out_c[g]) continue;
-                        bloch_L_raw_[k][g] = z1[0] * W1k[g][0] + z1[1] * W1k[g][1] + z1[2] * W1k[g][2] - c1k[g];
+                        float l_val = z[0] * Wk[g][0] + z[1] * Wk[g][1] + z[2] * Wk[g][2] - ck[g];
+                        bloch_L_raw_[k][g] += w * l_val;
                     }
                 }
             }
@@ -1000,9 +1429,11 @@ public:
                     }
                 }
                 int pair_idx = g_in * kBlochGrid + g_out;
-                float D_tk = has_c2
-                    ? (0.35f * cal_->D1_kgg[k][pair_idx] + cal_->D2_kgg[k][pair_idx])
-                    : cal_->D1_kgg[k][pair_idx];
+                float D_tk = 0.0f;
+                for (int bi = 0; bi < num_bloch; ++bi) {
+                    int c = bloch_idxs[bi];
+                    D_tk += w_eff[bi] * cal_->cams[c].D_kgg[k][pair_idx];
+                }
                 float sd = std::sqrt(std::max(D_tk, 1e-6f));
                 sqrt_D[k] = sd;
                 z_bin[k] = (s_in - s_out) / sd;
@@ -1052,9 +1483,7 @@ public:
                     ema_m_bloch_[k] = 0.18f * mc + 0.82f * ema_m_bloch_[k];
                 }
 
-                float p_out_norm = has_c2
-                    ? (0.5f * (p1_out / ref1 + p2_out / ref2))
-                    : (p1_out / ref1);
+                float p_out_norm = sum_p_out_norm / static_cast<float>(num_dir);
                 float out_inst = std::clamp((p_out_norm - 0.16f) / 0.24f, 0.0f, 1.0f);
                 ema_out_act_ = 0.10f * out_inst + 0.90f * ema_out_act_;
                 float gg = std::clamp(ema_g_gate_, 0.0f, 1.0f);
@@ -1064,91 +1493,95 @@ public:
                 }
             }
         } else if (mode == SteerMode::kSrp) {
-            // Dual-Cam 1000-4000 Hz SRP-PHAT Competitive Angular Gate (our #1 measured winner!)
-            float p1_in = -1.0f, p1_out = -1.0f;
-            float p2_in = -1.0f, p2_out = -1.0f;
+            // N-Cam 1000-4000 Hz SRP-PHAT Competitive Angular Gate
             constexpr float kInvBins = 1.0f / static_cast<float>(kSrpBins);
+            float sum_m = 0.0f;
+            float min_m = 1e9f;
 
-            for (int g = 0; g < kGridN; ++g) {
-                float d_ang1 = std::fabs(grid_deg_[g] - smooth_deg1_);
-                bool in1 = (d_ang1 <= 6.0f);
-                bool out1 = (d_ang1 >= 16.0f);
-                if (in1 || out1) {
-                    float acc1 = 0.0f;
-                    for (int b = 0; b < kSrpBins; ++b) {
-                        acc1 += U1[b].real() * grid_e1_[g][b].real() - U1[b].imag() * grid_e1_[g][b].imag();
-                    }
-                    acc1 *= kInvBins;
-                    if (in1 && acc1 > p1_in) p1_in = acc1;
-                    if (out1 && acc1 > p1_out) p1_out = acc1;
-                }
-                if (has_c2) {
-                    float d_ang2 = std::fabs(grid_deg_[g] - smooth_deg2_);
-                    bool in2 = (d_ang2 <= 6.0f);
-                    bool out2 = (d_ang2 >= 16.0f);
-                    if (in2 || out2) {
-                        float acc2 = 0.0f;
+            for (int di = 0; di < num_dir; ++di) {
+                int c = dir_idxs[di];
+                float p_in = -1.0f, p_out = -1.0f;
+                float deg_c = cams_[c].smooth_deg;
+                for (int g = 0; g < kGridN; ++g) {
+                    float d_ang = std::fabs(grid_deg_[g] - deg_c);
+                    bool is_in = (d_ang <= 6.0f);
+                    bool is_out = (d_ang >= 16.0f);
+                    if (is_in || is_out) {
+                        float acc = 0.0f;
                         for (int b = 0; b < kSrpBins; ++b) {
-                            acc2 += U2[b].real() * grid_e2_[g][b].real() - U2[b].imag() * grid_e2_[g][b].imag();
+                            acc += U[c][b].real() * cams_[c].grid_e[g][b].real() -
+                                   U[c][b].imag() * cams_[c].grid_e[g][b].imag();
                         }
-                        acc2 *= kInvBins;
-                        if (in2 && acc2 > p2_in) p2_in = acc2;
-                        if (out2 && acc2 > p2_out) p2_out = acc2;
+                        acc *= kInvBins;
+                        if (is_in && acc > p_in) p_in = acc;
+                        if (is_out && acc > p_out) p_out = acc;
                     }
                 }
+                float ref_c = std::max(0.15f, ctrl.cam[c].srp_ref.load());
+                float m_c = (p_in - p_out) / ref_c;
+                sum_m += m_c;
+                if (m_c < min_m) min_m = m_c;
             }
 
-            float m1 = (p1_in - p1_out) / ref1;
-            float m2 = has_c2 ? ((p2_in - p2_out) / ref2) : m1;
-            float score = 0.55f * (0.5f * (m1 + m2)) + 0.45f * std::min(m1, m2);
+            float mean_m = sum_m / static_cast<float>(num_dir);
+            float score = 0.55f * mean_m + 0.45f * min_m + ild_adj;
             float g_raw = 1.0f / (1.0f + std::exp(-7.5f * (score + 0.06f)));
             g_raw = std::clamp(g_raw, floor_g, 1.0f);
             ema_frame_g_ = 0.14f * g_raw + 0.86f * ema_frame_g_;
             mask.fill(std::clamp(ema_frame_g_, floor_g, 1.0f));
         } else if (mode == SteerMode::kB2a) {
             // Room-normalized 1000-4000 Hz PHAT alignment mask
-            float acc1 = 0.0f, acc2 = 0.0f;
-            for (int b = 0; b < kSrpBins; ++b) {
-                float f = freqs_[kSrpLo + b];
-                float p1 = -2.0f * kPi * f * tau1;
-                acc1 += U1[b].real() * std::cos(p1) - U1[b].imag() * std::sin(p1);
-                if (has_c2) {
-                    float p2 = -2.0f * kPi * f * tau2;
-                    acc2 += U2[b].real() * std::cos(p2) - U2[b].imag() * std::sin(p2);
+            float prod = 1.0f;
+            for (int di = 0; di < num_dir; ++di) {
+                int c = dir_idxs[di];
+                const float d_c = ctrl.cam[c].d_m.load();
+                const float o_c = ctrl.cam[c].offset_s.load();
+                const float tau_c = (d_c / kSoundSpeed) * std::sin(cams_[c].smooth_deg * kPi / 180.0f) + o_c;
+                float acc = 0.0f;
+                for (int b = 0; b < kSrpBins; ++b) {
+                    float f = freqs_[kSrpLo + b];
+                    float p = -2.0f * kPi * f * tau_c;
+                    acc += U[c][b].real() * std::cos(p) - U[c][b].imag() * std::sin(p);
                 }
+                float s_c = acc / static_cast<float>(kSrpBins);
+                float ref_c = std::max(0.15f, ctrl.cam[c].srp_ref.load());
+                float g_c = std::clamp((s_c - 0.08f) / std::max(0.15f, ref_c - 0.08f), 0.0f, 1.0f);
+                prod *= std::max(g_c, 1e-6f);
             }
-            float s1 = acc1 / static_cast<float>(kSrpBins);
-            float s2 = has_c2 ? (acc2 / static_cast<float>(kSrpBins)) : s1;
-            float g1 = std::clamp((s1 - 0.08f) / std::max(0.15f, ref1 - 0.08f), 0.0f, 1.0f);
-            float g2 = std::clamp((s2 - 0.08f) / std::max(0.15f, ref2 - 0.08f), 0.0f, 1.0f);
-            float g_raw = std::clamp(std::pow(std::max(g1 * g2, 1e-6f), 0.85f), floor_g, 1.0f);
+            float prod_norm = std::pow(std::max(prod, 1e-18f), 2.0f / static_cast<float>(num_dir));
+            float g_raw = std::clamp(std::pow(std::max(prod_norm, 1e-6f), 0.85f), floor_g, 1.0f);
             ema_frame_g_ = 0.15f * g_raw + 0.85f * ema_frame_g_;
             mask.fill(std::clamp(ema_frame_g_, floor_g, 1.0f));
         } else {
             // Mode kB6: Subband competitive angle-ratio mask in 1000-4000 Hz
+            float tau_dir[kMaxCams]{};
+            for (int di = 0; di < num_dir; ++di) {
+                int c = dir_idxs[di];
+                const float d_c = ctrl.cam[c].d_m.load();
+                const float o_c = ctrl.cam[c].offset_s.load();
+                tau_dir[di] = (d_c / kSoundSpeed) * std::sin(cams_[c].smooth_deg * kPi / 180.0f) + o_c;
+            }
             float sum_llr = 0.0f;
             std::array<float, kSrpBins> bin_g{};
+            const float norm_scale = 2.0f / static_cast<float>(num_dir);
             for (int b = 0; b < kSrpBins; ++b) {
                 float f = freqs_[kSrpLo + b];
-                float p1 = -2.0f * kPi * f * tau1;
-                float t1 = U1[b].real() * std::cos(p1) - U1[b].imag() * std::sin(p1);
-                float t2 = t1;
-                if (has_c2) {
-                    float p2 = -2.0f * kPi * f * tau2;
-                    t2 = U2[b].real() * std::cos(p2) - U2[b].imag() * std::sin(p2);
-                }
-                float c1_max = -1.0f, c2_max = -1.0f;
-                for (int g = 0; g < kGridN; g += 4) {
-                    if (std::fabs(grid_deg_[g] - smooth_deg1_) >= 18.0f) {
-                        float v1 = U1[b].real() * grid_e1_[g][b].real() - U1[b].imag() * grid_e1_[g][b].imag();
-                        if (v1 > c1_max) c1_max = v1;
+                float sum_diff = 0.0f;
+                for (int di = 0; di < num_dir; ++di) {
+                    int c = dir_idxs[di];
+                    float p = -2.0f * kPi * f * tau_dir[di];
+                    float t_c = U[c][b].real() * std::cos(p) - U[c][b].imag() * std::sin(p);
+                    float c_max = -1.0f;
+                    for (int g = 0; g < kGridN; g += 4) {
+                        if (std::fabs(grid_deg_[g] - cams_[c].smooth_deg) >= 18.0f) {
+                            float v = U[c][b].real() * cams_[c].grid_e[g][b].real() -
+                                      U[c][b].imag() * cams_[c].grid_e[g][b].imag();
+                            if (v > c_max) c_max = v;
+                        }
                     }
-                    if (has_c2 && std::fabs(grid_deg_[g] - smooth_deg2_) >= 18.0f) {
-                        float v2 = U2[b].real() * grid_e2_[g][b].real() - U2[b].imag() * grid_e2_[g][b].imag();
-                        if (v2 > c2_max) c2_max = v2;
-                    }
+                    sum_diff += (t_c - c_max);
                 }
-                float llr = (t1 - c1_max) + (has_c2 ? (t2 - c2_max) : (t1 - c1_max));
+                float llr = norm_scale * sum_diff;
                 sum_llr += llr;
                 ema_bin_llr_[b] = 0.20f * llr + 0.80f * ema_bin_llr_[b];
                 bin_g[b] = 1.0f / (1.0f + std::exp(-4.5f * (ema_bin_llr_[b] + 0.25f)));
@@ -1162,17 +1595,33 @@ public:
             }
         }
 
-        // Primary output: calibrated 2-mic DAS on Cam 2 (when present, else Cam 1) * spatial mask
-        const auto& XL = has_c2 ? X2L_ : X1L_;
-        const auto& XR = has_c2 ? X2R_ : X1R_;
-        const float g_inv = has_c2 ? g2_inv : g1_inv;
-        const float tau_p = has_c2 ? tau2 : tau1;
+        // Render primary camera output (mono pass or calibrated 2-mic DAS) with click-free crossfade
+        auto render_cam = [&](int c, int k) -> std::complex<float> {
+            float trim = ctrl.cam[c].level_trim.load();
+            if (hops[c].channels <= 1) {
+                return cams_[c].X[0][k] * trim;
+            }
+            const float d_c = ctrl.cam[c].d_m.load();
+            const float o_c = ctrl.cam[c].offset_s.load();
+            const float tau_c = (d_c / kSoundSpeed) * std::sin(cams_[c].smooth_deg * kPi / 180.0f) + o_c;
+            const bool cal_k = (has_cal_root && c < static_cast<int>(cal_->cams.size()) && cal_->cams[c].valid);
+            const float gk = cal_k ? cal_->cams[c].g_inv[k] : ctrl.cam[c].r_inv_gain.load();
+            const float phi = -2.0f * kPi * freqs_[k] * tau_c;
+            std::complex<float> steer(std::cos(phi), std::sin(phi));
+            return (0.5f * (cams_[c].X[0][k] + (cams_[c].X[1][k] * gk) * steer)) * trim;
+        };
+
+        const bool do_xfade = (xfade_rem_ > 0 && xfade_from_prim_ >= 0 &&
+                               xfade_from_prim_ < nc && active[xfade_from_prim_]);
+        const float xfade_alpha = do_xfade ? (static_cast<float>(9 - xfade_rem_) / 9.0f) : 1.0f;
+        if (xfade_rem_ > 0) --xfade_rem_;
 
         for (int k = 0; k < kBins; ++k) {
-            float gk = use_cal_bins ? (has_c2 ? cal_->g2_inv[k] : cal_->g1_inv[k]) : g_inv;
-            float phi = -2.0f * kPi * freqs_[k] * tau_p;
-            std::complex<float> steer(std::cos(phi), std::sin(phi));
-            std::complex<float> y = 0.5f * (XL[k] + (XR[k] * gk) * steer);
+            std::complex<float> y = render_cam(prim, k);
+            if (do_xfade) {
+                std::complex<float> y_old = render_cam(xfade_from_prim_, k);
+                y = (1.0f - xfade_alpha) * y_old + xfade_alpha * y;
+            }
             Y_[k] = y * mask[k];
             if (k > 0 && k < kNfft / 2) Y_[kNfft - k] = std::conj(Y_[k]);
         }
@@ -1191,6 +1640,24 @@ public:
     }
 
 private:
+    struct CamDspState {
+        std::array<std::array<float, kNfft>, 2> in_buf{};
+        std::array<std::array<std::complex<float>, kNfft>, 2> X{};
+        std::array<std::complex<float>, kSrpBins> ema_c{};
+        std::array<std::array<std::complex<float>, kSrpBins>, kGridN> grid_e{};
+        std::array<std::complex<float>, kSrpBins> grid_u_d{};
+        std::array<float, kBlochKm> pf_l{};
+        std::array<float, kBlochKm> pf_r{};
+        std::array<float, kBlochKm> ps_l{};
+        std::array<float, kBlochKm> ps_r{};
+        std::array<std::complex<float>, kBlochKm> cf{};
+        std::array<std::complex<float>, kBlochKm> cs{};
+        float ema_m = 0.0f;
+        float ema_pwr = 0.0f;
+        float smooth_deg = 0.0f;
+        bool deg_init = false;
+    };
+
     static void shift_and_append(std::array<float, kNfft>& buf, const std::array<float, kHop>& hop) {
         std::copy(buf.begin() + kHop, buf.end(), buf.begin());
         std::copy(hop.begin(), hop.end(), buf.begin() + (kNfft - kHop));
@@ -1229,50 +1696,22 @@ private:
     std::array<float, kNfft> win_s_{};
     std::array<float, kBins> freqs_{};
     std::array<float, kGridN> grid_deg_{};
-    std::array<std::array<std::complex<float>, kSrpBins>, kGridN> grid_e1_{};
-    std::array<std::array<std::complex<float>, kSrpBins>, kGridN> grid_e2_{};
-    std::array<std::complex<float>, kSrpBins> grid_u1_d_{};
-    std::array<std::complex<float>, kSrpBins> grid_u2_d_{};
     uint32_t built_cal_ver_ = 0;
 
-    std::array<float, kNfft> in_c1_l_{};
-    std::array<float, kNfft> in_c1_r_{};
-    std::array<float, kNfft> in_c2_l_{};
-    std::array<float, kNfft> in_c2_r_{};
+    std::array<CamDspState, kMaxCams> cams_{};
+    std::array<std::complex<float>, kNfft> Y_{};
     std::array<float, kHop> ola_tail_{};
 
-    std::array<std::complex<float>, kNfft> X1L_{};
-    std::array<std::complex<float>, kNfft> X1R_{};
-    std::array<std::complex<float>, kNfft> X2L_{};
-    std::array<std::complex<float>, kNfft> X2R_{};
-    std::array<std::complex<float>, kNfft> Y_{};
-
-    std::array<std::complex<float>, kSrpBins> ema_c1_{};
-    std::array<std::complex<float>, kSrpBins> ema_c2_{};
     std::array<float, kSrpBins> ema_bin_llr_{};
-
-    // Stokes/Bloch-Sphere GLRT state (zero dynamic allocations per hop)
-    std::array<float, kBlochKm> bloch_p1s_l_{};
-    std::array<float, kBlochKm> bloch_p1s_r_{};
-    std::array<std::complex<float>, kBlochKm> bloch_c1s_{};
-    std::array<float, kBlochKm> bloch_p2f_l_{};
-    std::array<float, kBlochKm> bloch_p2f_r_{};
-    std::array<std::complex<float>, kBlochKm> bloch_c2f_{};
-    std::array<float, kBlochKm> bloch_p2s_l_{};
-    std::array<float, kBlochKm> bloch_p2s_r_{};
-    std::array<std::complex<float>, kBlochKm> bloch_c2s_{};
     std::array<std::array<float, kBlochGrid>, kBlochKm> bloch_L_raw_{};
     std::array<float, kBins> ema_m_bloch_{};
-    float ema_m1_ = 0.0f;
-    float ema_m2_ = 0.0f;
     float ema_g_gate_ = 0.0f;
     float ema_out_act_ = 0.0f;
-
-    bool deg_initialized_ = false;
-    bool warned_missing_cal_ = false;
-    float smooth_deg1_ = 0.0f;
-    float smooth_deg2_ = 0.0f;
     float ema_frame_g_ = 1.0f;
+    int cur_prim_ = -1;
+    int xfade_from_prim_ = -1;
+    int xfade_rem_ = 0;
+    bool warned_missing_cal_ = false;
 };
 
 // ---------------- Runtime ALSA Device Auto-Detection ----------------
@@ -1283,9 +1722,12 @@ struct DetectedAlsaDev {
     std::string product;
     std::string usb_path;
     std::string vid_pid;
+    std::string serial;
     int card = -1;
     int pcm_dev = 0;
     int tier = 99;
+    int hw_channels = -1;
+    std::string hw_rates;
 };
 
 std::string read_trimmed_file(const std::filesystem::path& p) {
@@ -1296,11 +1738,6 @@ std::string read_trimmed_file(const std::filesystem::path& p) {
     while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) {
         s.pop_back();
     }
-    return s;
-}
-
-std::string to_lower_copy(std::string s) {
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
 
@@ -1319,6 +1756,73 @@ std::filesystem::path find_usb_parent_dir(const std::filesystem::path& sys_dev) 
         cur = parent;
     }
     return {};
+}
+
+void parse_usb_stream0_capture_ac(int card, int& out_max_ch, std::string& out_rates) {
+    out_max_ch = -1;
+    out_rates.clear();
+    if (card < 0) return;
+    std::ifstream ifs("/proc/asound/card" + std::to_string(card) + "/stream0");
+    if (!ifs) return;
+
+    bool in_capture = false;
+    std::vector<int> rates;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        std::string stripped = trim_copy(line);
+        if (stripped.empty()) continue;
+        if (stripped == "Capture:") {
+            in_capture = true;
+            continue;
+        }
+        if (!line.empty() && !std::isspace(static_cast<unsigned char>(line[0])) &&
+            stripped.back() == ':') {
+            in_capture = false;
+            continue;
+        }
+        if (!in_capture) continue;
+
+        if (stripped.rfind("Channels:", 0) == 0) {
+            int ch = 0;
+            if (std::sscanf(stripped.c_str() + 9, "%d", &ch) == 1 && ch > out_max_ch) {
+                out_max_ch = ch;
+            }
+        } else if (stripped.rfind("Rates:", 0) == 0) {
+            std::string rhs = trim_copy(stripped.substr(6));
+            int lo = 0, hi = 0;
+            if (std::sscanf(rhs.c_str(), "%d - %d", &lo, &hi) == 2) {
+                if (lo > hi) std::swap(lo, hi);
+                constexpr int kStdRates[] = {8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000};
+                rates.push_back(lo);
+                rates.push_back(hi);
+                for (int sr : kStdRates) {
+                    if (sr >= lo && sr <= hi) rates.push_back(sr);
+                }
+            } else {
+                const char* p = rhs.c_str();
+                while (*p) {
+                    if (std::isdigit(static_cast<unsigned char>(*p))) {
+                        char* endp = nullptr;
+                        long val = std::strtol(p, &endp, 10);
+                        if (val > 0) rates.push_back(static_cast<int>(val));
+                        p = endp;
+                    } else {
+                        ++p;
+                    }
+                }
+            }
+        }
+    }
+    if (!rates.empty()) {
+        std::sort(rates.begin(), rates.end());
+        rates.erase(std::unique(rates.begin(), rates.end()), rates.end());
+        std::ostringstream oss;
+        for (size_t i = 0; i < rates.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << rates[i];
+        }
+        out_rates = oss.str();
+    }
 }
 
 void detect_alsa_devices(std::vector<DetectedAlsaDev>& captures,
@@ -1357,12 +1861,13 @@ void detect_alsa_devices(std::vector<DetectedAlsaDev>& captures,
         fs::path usb_dir = find_usb_parent_dir(card_dir / "device");
         bool is_usb = !usb_dir.empty();
 
-        std::string vid_pid, usb_path, product = desc;
+        std::string vid_pid, usb_path, serial, product = trim_copy(desc);
         if (is_usb) {
             std::string vid = to_lower_copy(read_trimmed_file(usb_dir / "idVendor"));
             std::string pid = to_lower_copy(read_trimmed_file(usb_dir / "idProduct"));
             vid_pid = vid + ":" + pid;
             usb_path = usb_dir.filename().string();
+            serial = read_trimmed_file(usb_dir / "serial");
             std::string prod = read_trimmed_file(usb_dir / "product");
             if (!prod.empty()) product = prod;
         }
@@ -1375,8 +1880,10 @@ void detect_alsa_devices(std::vector<DetectedAlsaDev>& captures,
             d.product = product;
             d.usb_path = usb_path;
             d.vid_pid = vid_pid;
+            d.serial = serial;
             d.card = card;
             d.pcm_dev = dev;
+            parse_usb_stream0_capture_ac(card, d.hw_channels, d.hw_rates);
             if (vid_pid == "046d:085b") d.tier = 0;
             else if (is_usb) d.tier = 1;
             else d.tier = 2;
@@ -1390,6 +1897,7 @@ void detect_alsa_devices(std::vector<DetectedAlsaDev>& captures,
             d.product = product;
             d.usb_path = usb_path;
             d.vid_pid = vid_pid;
+            d.serial = serial;
             d.card = card;
             d.pcm_dev = dev;
             std::string low = to_lower_copy(card_id + " " + desc);
@@ -1421,13 +1929,40 @@ void detect_alsa_devices(std::vector<DetectedAlsaDev>& captures,
     });
 }
 
+void split_csv_tokens(const std::string& s, std::vector<std::string>& out) {
+    std::istringstream iss(s);
+    std::string tok;
+    while (std::getline(iss, tok, ',')) {
+        tok = trim_copy(tok);
+        if (!tok.empty()) out.push_back(tok);
+    }
+}
+
+bool parse_cam_index_str(const std::string& s, int& out_0based) {
+    std::string low = to_lower_copy(trim_copy(s));
+    if (low.rfind("cam", 0) == 0) low = low.substr(3);
+    if (low.empty()) return false;
+    char* endp = nullptr;
+    long v = std::strtol(low.c_str(), &endp, 10);
+    if (endp == low.c_str() || *endp != '\0' || v < 1 || v > kMaxCams) return false;
+    out_0based = static_cast<int>(v - 1);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string cam1_dev = "auto";
     std::string cam2_dev = "auto";
+    bool legacy_cam1_set = false;
+    bool legacy_cam2_set = false;
+    std::vector<std::string> explicit_live_cams;
+    std::string cams_arg;
+    int max_cams = kMaxCams;
+
     std::string out_dev = "auto";
-    std::string in_wav1, in_wav2, out_wav, cal_file;
+    std::string in_wav1, in_wav2, in_cams_arg, out_wav, cal_file;
+    std::vector<std::string> explicit_in_cams;
     int udp_port = 5005;
     int rt_core = -1;
     unsigned int alsa_periods = 2;  // 2 x 64 = 4 ms buffer (low latency!)
@@ -1438,20 +1973,132 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next_val = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
-        if (a == "--cam1") cam1_dev = next_val();
-        else if (a == "--cam2") cam2_dev = next_val();
-        else if (a == "--out") out_dev = next_val();
-        else if (a == "--list-devices") list_devices = true;
-        else if (a == "--port") udp_port = std::stoi(next_val());
-        else if (a == "--rt-core") rt_core = std::stoi(next_val());
-        else if (a == "--periods") alsa_periods = static_cast<unsigned int>(std::stoi(next_val()));
-        else if (a == "--deg") {
-            float d = std::stof(next_val());
-            ctrl.deg_cam1.store(d);
-            ctrl.deg_cam2.store(d);
-        } else if (a == "--deg1") ctrl.deg_cam1.store(std::stof(next_val()));
-        else if (a == "--deg2") ctrl.deg_cam2.store(std::stof(next_val()));
-        else if (a == "--mode") {
+
+        if (a == "--cam1") {
+            cam1_dev = next_val();
+            legacy_cam1_set = true;
+        } else if (a == "--cam2") {
+            cam2_dev = next_val();
+            legacy_cam2_set = true;
+        } else if (a == "--cams") {
+            cams_arg = next_val();
+        } else if (a == "--cam") {
+            explicit_live_cams.push_back(next_val());
+        } else if (a == "--max-cams") {
+            max_cams = std::clamp(std::stoi(next_val()), 1, kMaxCams);
+        } else if (a == "--out") {
+            out_dev = next_val();
+        } else if (a == "--list-devices") {
+            list_devices = true;
+        } else if (a == "--port") {
+            udp_port = std::stoi(next_val());
+        } else if (a == "--rt-core") {
+            rt_core = std::stoi(next_val());
+        } else if (a == "--periods") {
+            alsa_periods = static_cast<unsigned int>(std::stoi(next_val()));
+        } else if (a == "--primary-cam") {
+            std::string p = next_val();
+            std::string low = to_lower_copy(p);
+            if (low == "auto") {
+                ctrl.primary_cam.store(-1);
+            } else {
+                int idx = -1;
+                if (!parse_cam_index_str(p, idx)) {
+                    std::cerr << "Invalid --primary-cam: " << p << " (expected auto or 1.." << kMaxCams << ")\n";
+                    return 1;
+                }
+                ctrl.primary_cam.store(idx);
+            }
+        } else if (a == "--mic-pair") {
+            std::string spec = next_val();
+            size_t colon = spec.find(':');
+            size_t comma = (colon != std::string::npos) ? spec.find(',', colon + 1) : std::string::npos;
+            if (colon == std::string::npos || comma == std::string::npos) {
+                std::cerr << "Invalid --mic-pair: " << spec << " (expected cam:L,R e.g. 4:0,3)\n";
+                return 1;
+            }
+            int idx = -1;
+            if (!parse_cam_index_str(spec.substr(0, colon), idx)) {
+                std::cerr << "Invalid camera index in --mic-pair: " << spec << "\n";
+                return 1;
+            }
+            int ch_l = std::clamp(std::stoi(spec.substr(colon + 1, comma - colon - 1)), 0, kMaxMicsPerCam - 1);
+            int ch_r = std::clamp(std::stoi(spec.substr(comma + 1)), 0, kMaxMicsPerCam - 1);
+            ctrl.cam[idx].ch_l.store(ch_l);
+            ctrl.cam[idx].ch_r.store(ch_r);
+        } else if (a == "--ild-weight") {
+            ctrl.ild_weight.store(std::clamp(std::stof(next_val()), 0.0f, 2.0f));
+        } else if (a == "--cam-trim-db") {
+            std::vector<float> vals;
+            float v = 0.0f;
+            while (i + 1 < argc && static_cast<int>(vals.size()) < kMaxCams &&
+                   parse_float_token(argv[i + 1], v)) {
+                vals.push_back(v);
+                ++i;
+            }
+            if (vals.empty()) {
+                std::cerr << "--cam-trim-db expects at least 1 numeric dB value\n";
+                return 1;
+            }
+            for (size_t c = 0; c < vals.size(); ++c) {
+                ctrl.cam[c].level_trim.store(std::pow(10.0f, vals[c] / 20.0f));
+            }
+        } else if (a == "--deg") {
+            std::vector<std::pair<float, bool>> vals;
+            while (i + 1 < argc && static_cast<int>(vals.size()) < kMaxCams) {
+                std::string tok = argv[i + 1];
+                if (tok.rfind("--", 0) == 0) break;
+                float d = 0.0f;
+                bool act = true;
+                if (!parse_angle_token(tok, d, act)) break;
+                vals.emplace_back(d, act);
+                ++i;
+            }
+            if (vals.empty()) {
+                std::cerr << "--deg expects at least 1 angle (or 'off')\n";
+                return 1;
+            }
+            if (vals.size() == 1) {
+                for (int c = 0; c < kMaxCams; ++c) {
+                    ctrl.cam[c].deg.store(vals[0].first);
+                    ctrl.cam[c].angle_active.store(vals[0].second);
+                }
+            } else {
+                for (size_t c = 0; c < vals.size(); ++c) {
+                    ctrl.cam[c].deg.store(vals[c].first);
+                    ctrl.cam[c].angle_active.store(vals[c].second);
+                }
+            }
+        } else if (a == "--degs") {
+            std::vector<std::string> toks;
+            split_csv_tokens(next_val(), toks);
+            for (size_t c = 0; c < toks.size() && c < static_cast<size_t>(kMaxCams); ++c) {
+                float d = 0.0f;
+                bool act = true;
+                if (!parse_angle_token(toks[c], d, act)) {
+                    std::cerr << "Invalid angle in --degs: " << toks[c] << "\n";
+                    return 1;
+                }
+                ctrl.cam[c].deg.store(d);
+                ctrl.cam[c].angle_active.store(act);
+            }
+        } else if (a.rfind("--deg", 0) == 0 && a.size() == 6 &&
+                   std::isdigit(static_cast<unsigned char>(a[5]))) {
+            int idx = (a[5] - '1');
+            if (idx < 0 || idx >= kMaxCams) {
+                std::cerr << "Camera angle index out of range: " << a << "\n";
+                return 1;
+            }
+            float d = 0.0f;
+            bool act = true;
+            std::string tok = next_val();
+            if (!parse_angle_token(tok, d, act)) {
+                std::cerr << "Invalid angle for " << a << ": " << tok << "\n";
+                return 1;
+            }
+            ctrl.cam[idx].deg.store(d);
+            ctrl.cam[idx].angle_active.store(act);
+        } else if (a == "--mode") {
             std::string m = next_val();
             if (m == "bypass") ctrl.mode.store(static_cast<int>(SteerMode::kBypass));
             else if (m == "b2a") ctrl.mode.store(static_cast<int>(SteerMode::kB2a));
@@ -1463,55 +2110,142 @@ int main(int argc, char** argv) {
                 std::cerr << "Unknown --mode: " << m << " (expected srp|bloch|bloch_sep|b2a|b6|bypass)\n";
                 return 1;
             }
-        } else if (a == "--cal-file") cal_file = next_val();
-        else if (a == "--floor") {
-            ctrl.floor_gain.store(std::stof(next_val()));
+        } else if (a == "--cal-file") {
+            cal_file = next_val();
+        } else if (a == "--floor") {
+            ctrl.floor_gain.store(std::clamp(std::stof(next_val()), 0.01f, 0.9f));
             ctrl.floor_overridden.store(true);
-        }
-        else if (a == "--d-eff") {
-            float d1 = std::stof(next_val());
-            float d2 = (i + 1 < argc && argv[i + 1][0] != '-') ? std::stof(next_val()) : d1;
-            ctrl.d_cam1_m.store(d1);
-            ctrl.d_cam2_m.store(d2);
+        } else if (a == "--d-eff") {
+            std::vector<float> vals;
+            float v = 0.0f;
+            while (i + 1 < argc && static_cast<int>(vals.size()) < kMaxCams &&
+                   parse_float_token(argv[i + 1], v)) {
+                vals.push_back(v);
+                ++i;
+            }
+            if (vals.empty()) {
+                std::cerr << "--d-eff expects at least 1 value\n";
+                return 1;
+            }
+            if (vals.size() == 1) {
+                ctrl.cam[0].d_m.store(vals[0]);
+                ctrl.cam[1].d_m.store(vals[0]);
+                ctrl.cam[0].cal_overridden = true;
+                ctrl.cam[1].cal_overridden = true;
+            } else {
+                for (size_t c = 0; c < vals.size(); ++c) {
+                    ctrl.cam[c].d_m.store(vals[c]);
+                    ctrl.cam[c].cal_overridden = true;
+                }
+            }
             ctrl.cal_version.fetch_add(1);
         } else if (a == "--cal-offset-us") {
-            float o1 = std::stof(next_val());
-            float o2 = (i + 1 < argc && argv[i + 1][0] != '-') ? std::stof(next_val()) : o1;
-            ctrl.cam1_offset_s.store(o1 * 1e-6f);
-            ctrl.cam2_offset_s.store(o2 * 1e-6f);
+            std::vector<float> vals;
+            float v = 0.0f;
+            while (i + 1 < argc && static_cast<int>(vals.size()) < kMaxCams &&
+                   parse_float_token(argv[i + 1], v)) {
+                vals.push_back(v);
+                ++i;
+            }
+            if (vals.empty()) {
+                std::cerr << "--cal-offset-us expects at least 1 value\n";
+                return 1;
+            }
+            if (vals.size() == 1) {
+                ctrl.cam[0].offset_s.store(vals[0] * 1e-6f);
+                ctrl.cam[1].offset_s.store(vals[0] * 1e-6f);
+                ctrl.cam[0].cal_overridden = true;
+                ctrl.cam[1].cal_overridden = true;
+            } else {
+                for (size_t c = 0; c < vals.size(); ++c) {
+                    ctrl.cam[c].offset_s.store(vals[c] * 1e-6f);
+                    ctrl.cam[c].cal_overridden = true;
+                }
+            }
             ctrl.cal_version.fetch_add(1);
         } else if (a == "--cal-gain-db") {
-            float g1 = std::stof(next_val());
-            float g2 = (i + 1 < argc && argv[i + 1][0] != '-') ? std::stof(next_val()) : g1;
-            ctrl.cam1_r_inv_gain.store(std::pow(10.0f, -g1 / 20.0f));
-            ctrl.cam2_r_inv_gain.store(std::pow(10.0f, -g2 / 20.0f));
+            std::vector<float> vals;
+            float v = 0.0f;
+            while (i + 1 < argc && static_cast<int>(vals.size()) < kMaxCams &&
+                   parse_float_token(argv[i + 1], v)) {
+                vals.push_back(v);
+                ++i;
+            }
+            if (vals.empty()) {
+                std::cerr << "--cal-gain-db expects at least 1 value\n";
+                return 1;
+            }
+            if (vals.size() == 1) {
+                float inv = std::pow(10.0f, -vals[0] / 20.0f);
+                ctrl.cam[0].r_inv_gain.store(inv);
+                ctrl.cam[1].r_inv_gain.store(inv);
+                ctrl.cam[0].cal_overridden = true;
+                ctrl.cam[1].cal_overridden = true;
+            } else {
+                for (size_t c = 0; c < vals.size(); ++c) {
+                    ctrl.cam[c].r_inv_gain.store(std::pow(10.0f, -vals[c] / 20.0f));
+                    ctrl.cam[c].cal_overridden = true;
+                }
+            }
         } else if (a == "--srp-ref") {
-            float r1 = std::stof(next_val());
-            float r2 = (i + 1 < argc && argv[i + 1][0] != '-') ? std::stof(next_val()) : r1;
-            ctrl.srp_ref1.store(r1);
-            ctrl.srp_ref2.store(r2);
-        } else if (a == "--duration") duration_s = std::stof(next_val());
-        else if (a == "--in-cam1") in_wav1 = next_val();
-        else if (a == "--in-cam2") in_wav2 = next_val();
-        else if (a == "--wav") out_wav = next_val();
-        else if (a == "--help" || a == "-h") {
+            std::vector<float> vals;
+            float v = 0.0f;
+            while (i + 1 < argc && static_cast<int>(vals.size()) < kMaxCams &&
+                   parse_float_token(argv[i + 1], v)) {
+                vals.push_back(v);
+                ++i;
+            }
+            if (vals.empty()) {
+                std::cerr << "--srp-ref expects at least 1 value\n";
+                return 1;
+            }
+            if (vals.size() == 1) {
+                ctrl.cam[0].srp_ref.store(vals[0]);
+                ctrl.cam[1].srp_ref.store(vals[0]);
+                ctrl.cam[0].cal_overridden = true;
+                ctrl.cam[1].cal_overridden = true;
+            } else {
+                for (size_t c = 0; c < vals.size(); ++c) {
+                    ctrl.cam[c].srp_ref.store(vals[c]);
+                    ctrl.cam[c].cal_overridden = true;
+                }
+            }
+        } else if (a == "--duration") {
+            duration_s = std::stof(next_val());
+        } else if (a == "--in-cam1") {
+            in_wav1 = next_val();
+        } else if (a == "--in-cam2") {
+            in_wav2 = next_val();
+        } else if (a == "--in-cams") {
+            in_cams_arg = next_val();
+        } else if (a == "--in-cam") {
+            explicit_in_cams.push_back(next_val());
+        } else if (a == "--wav") {
+            out_wav = next_val();
+        } else if (a == "--help" || a == "-h") {
             std::cout << "Usage: audio_core [options]\n"
-                      << "  --cam1 auto            ALSA capture dev 1 (default: auto)\n"
-                      << "  --cam2 auto            ALSA capture dev 2 (default: auto, or 'none')\n"
+                      << "  --cams auto|a,b,...    Comma-separated ALSA capture devices (default: auto = all up to --max-cams)\n"
+                      << "  --cam <dev>            Append an ALSA capture device (repeatable)\n"
+                      << "  --max-cams 8           Max capture cameras to open in auto mode (1.." << kMaxCams << ")\n"
+                      << "  --cam1 / --cam2        Legacy explicit ALSA devices 1 & 2 (or 'auto'/'none')\n"
                       << "  --out auto             ALSA playback dev (default: auto, or 'none')\n"
+                      << "  --primary-cam auto|N   Output source camera (auto or 1..N)\n"
+                      << "  --mic-pair cam:L,R     Select L/R mic channels inside a multi-mic camera (e.g. 4:0,3)\n"
+                      << "  --ild-weight 0.0       Optional inter-camera loudness gating weight (0..2)\n"
+                      << "  --cam-trim-db t1 ...   Per-camera gain trim in dB for ILD matching\n"
                       << "  --periods 2            ALSA buffer periods x 64 samples (2 ms/period; default: 2)\n"
                       << "  --rt-core 3            Pin DSP thread to CPU core + attempt SCHED_FIFO\n"
-                      << "  --list-devices         Print auto-detected ALSA devices and exit\n"
+                      << "  --list-devices         Print auto-detected ALSA devices (with ch/rates) and exit\n"
                       << "  --port 5005            UDP control port\n"
                       << "  --mode srp|bloch|bloch_sep|b2a|b6|bypass  Steering mode (default: srp)\n"
-                      << "  --cal-file cal.bin     Load 0-30s calibrated Stokes/Bloch-GLRT binary\n"
-                      << "  --deg <d> | --deg1 <d1> --deg2 <d2>  Target angles (-90..90)\n"
-                      << "  --d-eff d1 [d2]        Calibrated effective capsule spacing in meters\n"
-                      << "  --cal-offset-us o1 o2  Static zero-angle ITD offsets (us)\n"
-                      << "  --cal-gain-db g1 g2    Static FR/FL gain ratios (dB)\n"
-                      << "  --srp-ref r1 r2        Room on-target 1-4 kHz SRP calibration refs\n"
+                      << "  --cal-file cal.bin     Load calibrated Stokes/Bloch-GLRT binary (v1 or v2)\n"
+                      << "  --deg <d> | --degs d1,d2,off,... | --deg1 <d1> .. --deg8 <d8>  Target angles\n"
+                      << "  --d-eff d1 [d2 ...]    Calibrated effective capsule spacing in meters\n"
+                      << "  --cal-offset-us o1 ... Static zero-angle ITD offsets (us)\n"
+                      << "  --cal-gain-db g1 ...   Static FR/FL gain ratios (dB)\n"
+                      << "  --srp-ref r1 [r2 ...]  Room on-target 1-4 kHz SRP calibration refs\n"
                       << "  --wav out.wav          Optional mono 32 kHz output WAV\n"
-                      << "  --in-cam1 a.wav --in-cam2 b.wav  Offline WAV test mode\n"
+                      << "  --in-cams a.wav,b.wav,... | --in-cam a.wav | --in-cam1 a.wav --in-cam2 b.wav  Offline WAV mode\n"
                       << "  --duration <sec>       Stop after N seconds (live mode)\n";
             return 0;
         }
@@ -1524,8 +2258,11 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < caps.size(); ++i) {
             std::cout << "  cam" << (i + 1) << ": " << caps[i].alsa_name
                       << " (id=" << caps[i].card_id
+                      << ", ch=" << (caps[i].hw_channels >= 0 ? std::to_string(caps[i].hw_channels) : "?")
+                      << ", rates=[" << (caps[i].hw_rates.empty() ? "n/a" : caps[i].hw_rates) << "]"
                       << ", usb=" << (caps[i].usb_path.empty() ? "n/a" : caps[i].usb_path)
                       << ", vid:pid=" << (caps[i].vid_pid.empty() ? "n/a" : caps[i].vid_pid)
+                      << ", serial=" << (caps[i].serial.empty() ? "n/a" : caps[i].serial)
                       << ", product='" << caps[i].product << "')\n";
         }
         std::cout << "Playback devices (" << plays.size() << "):\n";
@@ -1558,22 +2295,54 @@ int main(int argc, char** argv) {
     }
 
     // ---------- Offline WAV mode ----------
-    if (!in_wav1.empty()) {
-        std::vector<StereoHop> h1, h2;
-        if (!read_wav_stereo(in_wav1, h1)) {
-            std::cerr << "Failed to read stereo WAV: " << in_wav1 << "\n";
+    std::vector<std::string> wav_paths;
+    if (!in_cams_arg.empty()) {
+        split_csv_tokens(in_cams_arg, wav_paths);
+    } else if (!explicit_in_cams.empty()) {
+        wav_paths = explicit_in_cams;
+    } else if (!in_wav1.empty()) {
+        wav_paths.push_back(in_wav1);
+        if (!in_wav2.empty()) wav_paths.push_back(in_wav2);
+    }
+
+    if (!wav_paths.empty()) {
+        if (static_cast<int>(wav_paths.size()) > kMaxCams) {
+            std::cerr << "Too many offline WAVs (" << wav_paths.size() << " > max " << kMaxCams << ")\n";
             return 1;
         }
-        bool has_c2 = (!in_wav2.empty() && read_wav_stereo(in_wav2, h2));
-        size_t total_hops = has_c2 ? std::min(h1.size(), h2.size()) : h1.size();
-        StereoHop empty_hop{};
+        const int n_cams = static_cast<int>(wav_paths.size());
+        ctrl.num_cams.store(n_cams);
+
+        std::vector<std::vector<CamHop>> cam_hops(n_cams);
+        size_t total_hops = SIZE_MAX;
+        for (int c = 0; c < n_cams; ++c) {
+            int nch = 0;
+            if (!read_wav_multich(wav_paths[c], cam_hops[c], nch)) {
+                std::cerr << "Failed to read WAV (" << wav_paths[c] << "): expected 16-bit PCM with 1.."
+                          << kMaxMicsPerCam << " channels\n";
+                return 1;
+            }
+            ctrl.cam[c].channels.store(nch);
+            total_hops = std::min(total_hops, cam_hops[c].size());
+        }
+        if (total_hops == SIZE_MAX || total_hops == 0) {
+            std::cerr << "No audio frames to process.\n";
+            return 1;
+        }
+
+        std::array<CamHop, kMaxCams> frame_hops{};
+        std::array<bool, kMaxCams> frame_has{};
         std::array<float, kHop> out_hop{};
 
         double sum_sq = 0.0;
         double sum_us = 0.0;
         float max_us = 0.0f;
         for (size_t i = 0; i < total_hops; ++i) {
-            engine->process_hop(h1[i], has_c2 ? h2[i] : empty_hop, has_c2, ctrl, out_hop);
+            for (int c = 0; c < n_cams; ++c) {
+                frame_hops[c] = cam_hops[c][i];
+                frame_has[c] = true;
+            }
+            engine->process_hop(frame_hops.data(), frame_has.data(), n_cams, ctrl, out_hop);
             if (!out_wav.empty()) wav_out.write_hop(out_hop.data(), kHop);
             for (float v : out_hop) sum_sq += static_cast<double>(v) * v;
             float u = ctrl.last_hop_us.load();
@@ -1582,7 +2351,9 @@ int main(int argc, char** argv) {
         }
         double rms_db = 10.0 * std::log10(sum_sq / (static_cast<double>(total_hops * kHop) + 1e-12) + 1e-18);
         double avg_us = sum_us / std::max<size_t>(total_hops, 1);
-        std::cout << "[OFFLINE] hops=" << total_hops
+        std::cout << "[OFFLINE] cams=" << n_cams
+                  << " primary=" << (ctrl.active_primary.load() + 1)
+                  << " hops=" << total_hops
                   << " (" << (total_hops * kHop / static_cast<double>(kFs)) << "s, 2ms/hop, 4ms WOLA delay)"
                   << " | rms=" << rms_db << " dBFS"
                   << " | dsp avg=" << avg_us << " us max=" << max_us << " us"
@@ -1591,40 +2362,118 @@ int main(int argc, char** argv) {
     }
 
     // ---------- Live Real-Time ALSA Mode ----------
-    if (cam1_dev == "auto" || cam2_dev == "auto" || out_dev == "auto") {
-        std::vector<DetectedAlsaDev> caps, plays;
-        detect_alsa_devices(caps, plays);
-        if (cam1_dev == "auto") {
-            if (caps.empty()) {
-                std::cerr << "Auto-detect failed: no ALSA capture device found.\n";
-                return 1;
-            }
-            cam1_dev = caps[0].alsa_name;
+    std::vector<DetectedAlsaDev> caps, plays;
+    detect_alsa_devices(caps, plays);
+
+    std::vector<std::string> cap_devs;
+    if (!cams_arg.empty() && to_lower_copy(trim_copy(cams_arg)) != "auto") {
+        split_csv_tokens(cams_arg, cap_devs);
+    } else if (!explicit_live_cams.empty()) {
+        cap_devs = explicit_live_cams;
+    } else if (legacy_cam1_set || legacy_cam2_set) {
+        cap_devs.push_back(cam1_dev);
+        if (cam2_dev != "none") cap_devs.push_back(cam2_dev);
+    } else {
+        for (size_t c = 0; c < caps.size() && static_cast<int>(c) < max_cams; ++c) {
+            cap_devs.push_back(caps[c].alsa_name);
         }
-        if (cam2_dev == "auto") cam2_dev = (caps.size() >= 2) ? caps[1].alsa_name : "none";
-        if (out_dev == "auto") out_dev = !plays.empty() ? plays[0].alsa_name : "default";
     }
-    std::cerr << "[ALSA] cam1=" << cam1_dev << " cam2=" << cam2_dev << " out=" << out_dev
-              << " periods=" << alsa_periods << "x" << kHop << " (" << (alsa_periods * 2) << " ms)\n";
+
+    if (static_cast<int>(cap_devs.size()) > max_cams) {
+        cap_devs.resize(static_cast<size_t>(max_cams));
+    }
+
+    // Resolve any "auto" entries in cap_devs
+    size_t auto_cap_cursor = 0;
+    for (size_t c = 0; c < cap_devs.size(); ++c) {
+        if (cap_devs[c] == "auto") {
+            if (auto_cap_cursor >= caps.size()) {
+                if (c == 0) {
+                    std::cerr << "Auto-detect failed: no ALSA capture device found.\n";
+                    return 1;
+                }
+                cap_devs.resize(c);
+                break;
+            }
+            cap_devs[c] = caps[auto_cap_cursor++].alsa_name;
+        }
+    }
+
+    if (cap_devs.empty()) {
+        std::cerr << "Auto-detect failed: no ALSA capture device found.\n";
+        return 1;
+    }
+
+    if (out_dev == "auto") {
+        out_dev = !plays.empty() ? plays[0].alsa_name : "default";
+    }
+
+    const int n_cams = static_cast<int>(cap_devs.size());
+    ctrl.num_cams.store(n_cams);
+
+    // Apply per-slot hardware calibration defaults in live mode so unknown models start neutral
+    for (int c = 0; c < n_cams; ++c) {
+        if (ctrl.cam[c].cal_overridden) continue;
+        const DetectedAlsaDev* det = nullptr;
+        for (const auto& d : caps) {
+            if (d.alsa_name == cap_devs[c]) {
+                det = &d;
+                break;
+            }
+        }
+        if (det) {
+            if (det->serial == "3DB6DFDF") {
+                ctrl.cam[c].d_m.store(0.0846f);
+                ctrl.cam[c].offset_s.store(-5.3e-6f);
+                ctrl.cam[c].r_inv_gain.store(1.718f);
+                ctrl.cam[c].srp_ref.store(0.270f);
+            } else if (det->serial == "DFB6DFDF") {
+                ctrl.cam[c].d_m.store(0.0703f);
+                ctrl.cam[c].offset_s.store(8.6e-6f);
+                ctrl.cam[c].r_inv_gain.store(1.302f);
+                ctrl.cam[c].srp_ref.store(0.451f);
+            } else if (det->vid_pid != "046d:085b" || !det->serial.empty()) {
+                ctrl.cam[c].d_m.store(0.075f);
+                ctrl.cam[c].offset_s.store(0.0f);
+                ctrl.cam[c].r_inv_gain.store(1.0f);
+                ctrl.cam[c].srp_ref.store(0.35f);
+            }
+        }
+    }
+    ctrl.cal_version.fetch_add(1);
+
+    std::cerr << "[ALSA] cams=" << n_cams << " (";
+    for (int c = 0; c < n_cams; ++c) {
+        std::cerr << "cam" << (c + 1) << "=" << cap_devs[c] << (c + 1 < n_cams ? ", " : "");
+    }
+    std::cerr << ") out=" << out_dev << " periods=" << alsa_periods << "x" << kHop
+              << " (" << (alsa_periods * 2) << " ms)\n";
 
     if (rt_core >= 0) try_enable_realtime(rt_core);
 
-    HopRing ring1(6), ring2(6);
-    bool use_cam2 = (cam2_dev != "none");
+    std::vector<std::unique_ptr<HopRing>> rings(static_cast<size_t>(n_cams));
+    for (int c = 0; c < n_cams; ++c) {
+        rings[c] = std::make_unique<HopRing>(8);
+    }
 
     std::thread udp_thr(udp_control_thread_fn, udp_port, std::ref(ctrl));
-    std::thread cap1_thr(capture_thread_fn, cam1_dev, alsa_periods, std::ref(ring1), std::ref(ctrl.xruns_cam1));
-    std::thread cap2_thr;
-    if (use_cam2) {
-        cap2_thr = std::thread(capture_thread_fn, cam2_dev, alsa_periods, std::ref(ring2), std::ref(ctrl.xruns_cam2));
+    std::vector<std::thread> cap_threads;
+    cap_threads.reserve(static_cast<size_t>(n_cams));
+    for (int c = 0; c < n_cams; ++c) {
+        cap_threads.emplace_back(capture_thread_fn, c, cap_devs[c], alsa_periods,
+                                 std::ref(*rings[c]), std::ref(ctrl));
     }
 
     snd_pcm_t* pcm_out = nullptr;
+    unsigned int out_ch = 2;
     if (out_dev != "none") {
-        pcm_out = open_alsa_pcm(out_dev, SND_PCM_STREAM_PLAYBACK, kHop, alsa_periods);
+        pcm_out = open_alsa_pcm(out_dev, SND_PCM_STREAM_PLAYBACK, 2, kHop, alsa_periods, nullptr, &out_ch);
     }
 
-    StereoHop h1{}, h2{}, last_h2{};
+    std::vector<CamHop> hops(static_cast<size_t>(n_cams));
+    std::vector<CamHop> last_hops(static_cast<size_t>(n_cams));
+    std::vector<uint32_t> stale_hops(static_cast<size_t>(n_cams), 0);
+    std::array<bool, kMaxCams> has_cam{};
     std::array<float, kHop> out_hop{};
     std::array<int16_t, kHop * 2> out_pcm{};
 
@@ -1634,29 +2483,42 @@ int main(int argc, char** argv) {
     uint64_t log_hops = 0;
 
     while (g_running.load()) {
-        if (!ring1.pop_wait(h1, 50)) continue;
-        bool got_c2 = false;
-        if (use_cam2) {
-            if (ring2.pop_latest_synced(h2)) {
-                last_h2 = h2;
-                got_c2 = true;
+        if (!rings[0]->pop_wait(hops[0], 50)) continue;
+        has_cam[0] = (hops[0].channels >= 1);
+
+        for (int c = 1; c < n_cams; ++c) {
+            if (rings[c]->pop_latest_synced(hops[c])) {
+                last_hops[c] = hops[c];
+                stale_hops[c] = 0;
+                has_cam[c] = (hops[c].channels >= 1);
             } else {
-                h2 = last_h2;
-                got_c2 = (ctrl.hops_processed.load() > 4);
+                if (stale_hops[c] < 1000u) ++stale_hops[c];
+                if (last_hops[c].channels >= 1 && stale_hops[c] < 25u) {
+                    hops[c] = last_hops[c];
+                    has_cam[c] = true;
+                } else {
+                    has_cam[c] = false;
+                }
             }
         }
 
-        engine->process_hop(h1, h2, got_c2, ctrl, out_hop);
+        engine->process_hop(hops.data(), has_cam.data(), n_cams, ctrl, out_hop);
         sum_us += ctrl.last_hop_us.load();
         ++log_hops;
 
         if (!out_wav.empty()) wav_out.write_hop(out_hop.data(), kHop);
 
         if (pcm_out) {
-            for (int i = 0; i < kHop; ++i) {
-                int16_t s = static_cast<int16_t>(std::lrint(std::clamp(out_hop[i], -0.999f, 0.999f) * 32767.0f));
-                out_pcm[2 * i] = s;
-                out_pcm[2 * i + 1] = s;
+            if (out_ch == 1) {
+                for (int i = 0; i < kHop; ++i) {
+                    out_pcm[i] = static_cast<int16_t>(std::lrint(std::clamp(out_hop[i], -0.999f, 0.999f) * 32767.0f));
+                }
+            } else {
+                for (int i = 0; i < kHop; ++i) {
+                    int16_t s = static_cast<int16_t>(std::lrint(std::clamp(out_hop[i], -0.999f, 0.999f) * 32767.0f));
+                    out_pcm[2 * i] = s;
+                    out_pcm[2 * i + 1] = s;
+                }
             }
             snd_pcm_sframes_t wr = snd_pcm_writei(pcm_out, out_pcm.data(), kHop);
             if (wr == -EPIPE) {
@@ -1670,14 +2532,30 @@ int main(int argc, char** argv) {
         auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration<float>(now - t_last_log).count() >= 1.0f) {
             double avg_us = sum_us / std::max<uint64_t>(log_hops, 1);
-            std::cerr << "[LIVE] deg=(" << ctrl.deg_cam1.load() << "," << ctrl.deg_cam2.load() << ")"
-                      << " mode=" << ctrl.mode.load()
+            std::cerr << "[LIVE] cams=" << n_cams
+                      << " prim=" << (ctrl.active_primary.load() + 1)
+                      << " deg=(";
+            for (int c = 0; c < n_cams; ++c) {
+                if (c > 0) std::cerr << ",";
+                if (ctrl.cam[c].angle_active.load()) std::cerr << ctrl.cam[c].deg.load();
+                else std::cerr << "off";
+            }
+            std::cerr << ") ch=(";
+            for (int c = 0; c < n_cams; ++c) {
+                if (c > 0) std::cerr << ",";
+                std::cerr << ctrl.cam[c].channels.load();
+            }
+            std::cerr << ") mode=" << ctrl.mode.load()
                       << " mask=" << ctrl.last_mask.load()
                       << " rms=" << ctrl.last_rms_dbfs.load() << " dBFS"
                       << " | dsp=" << avg_us << " us/2ms (" << (avg_us / 20.0) << "% core)"
-                      << " | xruns=" << ctrl.xruns_cam1.load() << "/" << ctrl.xruns_cam2.load()
-                      << "/" << ctrl.xruns_out.load()
-                      << " slips=" << ring1.slips() << "/" << ring2.slips() << "\n";
+                      << " | xruns=";
+            for (int c = 0; c < n_cams; ++c) std::cerr << ctrl.cam[c].xruns.load() << "/";
+            std::cerr << ctrl.xruns_out.load() << " slips=";
+            for (int c = 0; c < n_cams; ++c) {
+                std::cerr << rings[c]->slips() << (c + 1 < n_cams ? "/" : "");
+            }
+            std::cerr << "\n";
             sum_us = 0.0;
             log_hops = 0;
             t_last_log = now;
@@ -1690,8 +2568,9 @@ int main(int argc, char** argv) {
     }
 
     if (pcm_out) snd_pcm_close(pcm_out);
-    if (cap1_thr.joinable()) cap1_thr.join();
-    if (cap2_thr.joinable()) cap2_thr.join();
+    for (auto& t : cap_threads) {
+        if (t.joinable()) t.join();
+    }
     if (udp_thr.joinable()) udp_thr.join();
     return 0;
 }
