@@ -3,11 +3,12 @@
 BetterMic Home Wi-Fi Dropbox Server (zero external dependencies).
 
 Run on your home laptop when you bring the box of Pixel 4 phones back from the theater:
-    python3 tools/dropbox_server.py --port 8080 --out ./uploads
+    python3 tools/dropbox_server.py --out ./uploads
 
+- Listens on port 47821 (HTTP + UDP LAN auto-discovery responder)
 - Accepts PUT /upload/<session_id>/<phone_id>/<filename> (verifying X-SHA256 if sent)
 - Accepts POST /status with JSON check-in summary
-- Serves a live dashboard at http://localhost:8080/ showing every phone that checked in
+- Serves a live dashboard at http://localhost:47821/ showing every phone that checked in
 """
 
 import argparse
@@ -21,6 +22,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
+DEFAULT_PORT = 47821
+UDP_PROBE_MSG = b"BETTERMIC_DISCOVER_V1"
 STATUS_LOCK = threading.Lock()
 PHONE_STATUS = {}
 
@@ -41,25 +44,16 @@ def local_lan_ip() -> str:
         return "127.0.0.1"
 
 
-def make_handler(out_root: Path, auth_token: str):
+def make_handler(out_root: Path):
     class DropboxHandler(BaseHTTPRequestHandler):
-        def _check_auth(self) -> bool:
-            if not auth_token:
-                return True
-            hdr = self.headers.get("Authorization", "")
-            if hdr == f"Bearer {auth_token}":
-                return True
-            self.send_response(401)
-            self.end_headers()
-            self.wfile.write(b"Unauthorized\n")
-            return False
-
         def do_GET(self):
             if self.path == "/health":
+                body = b'{"service":"bettermic-dropbox","version":1}\n'
                 self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(b"ok\n")
+                self.wfile.write(body)
                 return
 
             if self.path == "/" or self.path == "/status":
@@ -112,8 +106,6 @@ th{{background:#1e2a3a;}}
             self.end_headers()
 
         def do_PUT(self):
-            if not self._check_auth():
-                return
             parts = self.path.strip("/").split("/")
             if len(parts) != 4 or parts[0] != "upload":
                 self.send_response(400)
@@ -172,8 +164,6 @@ th{{background:#1e2a3a;}}
             self.wfile.write(json.dumps({"ok": True, "bytes": length, "sha256": actual_sha}).encode("utf-8"))
 
         def do_POST(self):
-            if not self._check_auth():
-                return
             if self.path != "/status":
                 self.send_response(404)
                 self.end_headers()
@@ -199,20 +189,38 @@ th{{background:#1e2a3a;}}
     return DropboxHandler
 
 
+def start_udp_responder(host: str, port: int):
+    def serve_udp():
+        reply = f"BETTERMIC_DROPBOX_V1 {port}".encode("ascii")
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind((host, port))
+                while True:
+                    data, addr = sock.recvfrom(1024)
+                    if data.strip() == UDP_PROBE_MSG:
+                        sock.sendto(reply, addr)
+        except OSError as exc:
+            print(f"Warning: UDP LAN discovery responder disabled ({exc}); phones will fall back to TCP scan.")
+
+    t = threading.Thread(target=serve_udp, name="BetterMicUdpDiscovery", daemon=True)
+    t.start()
+
+
 def main():
     parser = argparse.ArgumentParser(description="BetterMic Home Wi-Fi Dropbox Server")
     parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--out", default="./uploads", help="Directory for received sessions")
-    parser.add_argument("--token", default="", help="Optional Bearer token")
     args = parser.parse_args()
 
     out_root = Path(args.out)
     out_root.mkdir(parents=True, exist_ok=True)
     ip = local_lan_ip()
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(out_root, args.token))
-    print(f"BetterMic Dropbox listening on http://{ip}:{args.port}/")
+    start_udp_responder(args.host, args.port)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(out_root))
+    print(f"BetterMic Dropbox listening on http://{ip}:{args.port}/ (LAN auto-discovery enabled)")
     print(f"Dashboard: http://localhost:{args.port}/")
     print(f"Saving files under: {out_root.resolve()}")
     try:

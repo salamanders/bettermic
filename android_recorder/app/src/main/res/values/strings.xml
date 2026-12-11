@@ -5,8 +5,9 @@
     <string name="start_recording">START RECORDING</string>
     <string name="hold_to_stop">HOLD 2 SECONDS TO STOP</string>
     <string name="mount_hint">Mount horizontally (landscape) so Top + Bottom mics stay clear. Use Airplane Mode during the show.</string>
-    <string name="upload_settings">Upload Target</string>
     <string name="sync_now">Sync Now</string>
+    <string name="dropbox_auto_summary">Auto-upload: LAN Wi-Fi Dropbox (auto-scan port %1$d)</string>
+    <string name="dropbox_last_summary">Auto-upload: %1$s (LAN auto-scan)</string>
     <string name="notif_channel_name">BetterMic Recording</string>
     <string name="notif_recording_title">BetterMic recording raw audio</string>
     <string name="notif_recording_text">48 kHz 24-bit stereo UNPROCESSED active</string>

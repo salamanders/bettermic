@@ -107,9 +107,9 @@ class RecorderForegroundService : Service() {
             acquire(6 * 60 * 60 * 1000L)
         }
 
-        val config = UploadConfig.load(this)
+        val phoneId = LanDropboxDiscovery.phoneId(this)
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val sessionId = "${stamp}_${config.phoneId}"
+        val sessionId = "${stamp}_$phoneId"
         val sessionDir = File(UploadJobService.sessionsDir(this), sessionId).apply { mkdirs() }
         File(sessionDir, UploadJobService.RECORDING_MARKER).writeText("active\n")
         activeSessionDir = sessionDir
@@ -152,10 +152,10 @@ class RecorderForegroundService : Service() {
         videoRecorder = null
 
         if (sessionDir != null) {
-            val config = UploadConfig.load(this)
+            val phoneId = LanDropboxDiscovery.phoneId(this)
             val meta = SessionMeta.buildMetaJson(
                 sessionId = sessionId,
-                phoneId = config.phoneId,
+                phoneId = phoneId,
                 deviceModel = Build.MODEL,
                 androidVersion = Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT.toString(),
                 startWallTimeMs = startWallTimeMs,

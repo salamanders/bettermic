@@ -16,7 +16,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.net.HttpURLConnection
-import java.net.URL
+import java.net.URI
 import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -24,8 +24,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Zero-dependency Wi-Fi uploader powered by Android's built-in JobScheduler.
  *
  * Automatically wakes up when the phone reconnects to unmetered Wi-Fi (and survives reboots),
- * compresses audio.wav -> lossless audio.flac, uploads all files to either the Home Wi-Fi Dropbox
- * or Firebase Cloud Storage + Firestore, and retries with exponential backoff on transient failures.
+ * discovers the laptop LAN dropbox via [LanDropboxDiscovery], compresses audio.wav -> lossless
+ * audio.flac, uploads all session files, and retries with exponential backoff if the laptop is off.
  */
 class UploadJobService : JobService() {
 
@@ -48,20 +48,21 @@ class UploadJobService : JobService() {
     }
 
     private fun runUploadPass(): Boolean {
-        val config = UploadConfig.load(applicationContext)
-        if (!config.isConfigured()) {
-            Log.i(TAG, "Upload target not configured yet; skipping.")
-            return false
-        }
-
         val pendingDirs = listPendingSessionDirs(sessionsDir(applicationContext))
         if (pendingDirs.isEmpty()) return false
+
+        val dropboxUrl = LanDropboxDiscovery.findDropboxUrl(applicationContext, cancelled)
+        if (dropboxUrl == null) {
+            Log.i(TAG, "No BetterMic LAN dropbox found on port ${LanDropboxDiscovery.DEFAULT_PORT}; will retry.")
+            return true
+        }
+        val phoneId = LanDropboxDiscovery.phoneId(applicationContext)
 
         var anyFailed = false
         for (sessionDir in pendingDirs) {
             if (cancelled.get()) return true
             try {
-                uploadSession(sessionDir, config)
+                uploadSession(sessionDir, dropboxUrl, phoneId)
                 File(sessionDir, UPLOADED_MARKER).writeText("${System.currentTimeMillis()}\n")
                 Log.i(TAG, "Uploaded session ${sessionDir.name} successfully")
             } catch (t: Throwable) {
@@ -72,7 +73,7 @@ class UploadJobService : JobService() {
         return anyFailed
     }
 
-    private fun uploadSession(sessionDir: File, config: UploadConfig) {
+    private fun uploadSession(sessionDir: File, dropboxUrl: String, phoneId: String) {
         val sessionId = sessionDir.name
         val wavFile = File(sessionDir, "audio.wav")
         val flacFile = File(sessionDir, "audio.flac")
@@ -109,31 +110,22 @@ class UploadJobService : JobService() {
         for (file in files) {
             if (cancelled.get()) throw InterruptedException("Upload job stopped")
             val sha = SessionMeta.sha256Hex(file)
-            when (config.mode) {
-                UploadConfig.Mode.LOCAL_DROPBOX -> uploadToLocalDropbox(config, sessionId, file, sha)
-                UploadConfig.Mode.FIREBASE -> uploadToFirebaseStorage(config, sessionId, file, sha)
-            }
+            uploadToLocalDropbox(dropboxUrl, phoneId, sessionId, file, sha)
             uploadedMeta.add(Triple(file.name, file.length(), sha))
         }
 
-        when (config.mode) {
-            UploadConfig.Mode.LOCAL_DROPBOX -> postLocalStatus(config, sessionId, uploadedMeta)
-            UploadConfig.Mode.FIREBASE -> {
-                if (config.firebaseProjectId.isNotBlank()) {
-                    patchFirestoreStatus(config, sessionId, uploadedMeta)
-                }
-            }
-        }
+        postLocalStatus(dropboxUrl, phoneId, sessionId, uploadedMeta)
     }
 
     private fun uploadToLocalDropbox(
-        config: UploadConfig,
+        dropboxUrl: String,
+        phoneId: String,
         sessionId: String,
         file: File,
         sha256: String
     ) {
-        val base = config.localDropboxUrl.trim().trimEnd('/')
-        val url = URL("$base/upload/${enc(sessionId)}/${enc(config.phoneId)}/${enc(file.name)}")
+        val base = dropboxUrl.trim().trimEnd('/')
+        val url = URI("$base/upload/${enc(sessionId)}/${enc(phoneId)}/${enc(file.name)}").toURL()
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "PUT"
             doOutput = true
@@ -142,24 +134,22 @@ class UploadJobService : JobService() {
             setFixedLengthStreamingMode(file.length())
             setRequestProperty("Content-Type", "application/octet-stream")
             setRequestProperty("X-SHA256", sha256)
-            setRequestProperty("X-Phone-Id", config.phoneId)
-            if (config.authToken.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer ${config.authToken}")
-            }
+            setRequestProperty("X-Phone-Id", phoneId)
         }
         streamFileToConnection(file, conn)
     }
 
     private fun postLocalStatus(
-        config: UploadConfig,
+        dropboxUrl: String,
+        phoneId: String,
         sessionId: String,
         files: List<Triple<String, Long, String>>
     ) {
-        val base = config.localDropboxUrl.trim().trimEnd('/')
-        val url = URL("$base/status")
+        val base = dropboxUrl.trim().trimEnd('/')
+        val url = URI("$base/status").toURL()
         val payload = JSONObject().apply {
             put("sessionId", sessionId)
-            put("phoneId", config.phoneId)
+            put("phoneId", phoneId)
             put("deviceModel", Build.MODEL)
             put("batteryPct", readBatteryPct())
             put("uploadedAtMs", System.currentTimeMillis())
@@ -182,88 +172,12 @@ class UploadJobService : JobService() {
             readTimeout = 30_000
             setFixedLengthStreamingMode(payload.size)
             setRequestProperty("Content-Type", "application/json")
-            if (config.authToken.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer ${config.authToken}")
-            }
         }
         try {
             conn.outputStream.use { it.write(payload) }
             val code = conn.responseCode
             if (code !in 200..299) {
                 throw IllegalStateException("Local status POST HTTP $code")
-            }
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun uploadToFirebaseStorage(
-        config: UploadConfig,
-        sessionId: String,
-        file: File,
-        sha256: String
-    ) {
-        val objectPath = "sessions/$sessionId/${config.phoneId}/${file.name}"
-        val encodedName = URLEncoder.encode(objectPath, "UTF-8")
-        val url = URL("https://firebasestorage.googleapis.com/v0/b/${config.firebaseBucket}/o?uploadType=media&name=$encodedName")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 20_000
-            readTimeout = 180_000
-            setFixedLengthStreamingMode(file.length())
-            setRequestProperty("Content-Type", "application/octet-stream")
-            setRequestProperty("X-Goog-Meta-Sha256", sha256)
-            if (config.authToken.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer ${config.authToken}")
-            }
-        }
-        streamFileToConnection(file, conn)
-    }
-
-    private fun patchFirestoreStatus(
-        config: UploadConfig,
-        sessionId: String,
-        files: List<Triple<String, Long, String>>
-    ) {
-        val audioEntry = files.firstOrNull { it.first.startsWith("audio.") }
-        val videoEntry = files.firstOrNull { it.first == "video.mp4" }
-        val docUrl = URL(
-            "https://firestore.googleapis.com/v1/projects/${enc(config.firebaseProjectId)}" +
-                "/databases/(default)/documents/sessions/${enc(sessionId)}/nodes/${enc(config.phoneId)}"
-        )
-        val body = JSONObject().apply {
-            put("fields", JSONObject().apply {
-                put("phoneId", fsString(config.phoneId))
-                put("sessionId", fsString(sessionId))
-                put("deviceModel", fsString(Build.MODEL))
-                put("batteryPct", fsInt(readBatteryPct().toLong()))
-                put("uploadedAtMs", fsInt(System.currentTimeMillis()))
-                put("hasVideo", fsBool(videoEntry != null))
-                put("storagePrefix", fsString("gs://${config.firebaseBucket}/sessions/$sessionId/${config.phoneId}/"))
-                put("audioFile", fsString(audioEntry?.first ?: ""))
-                put("audioBytes", fsInt(audioEntry?.second ?: 0L))
-                put("audioSha256", fsString(audioEntry?.third ?: ""))
-                put("videoBytes", fsInt(videoEntry?.second ?: 0L))
-            })
-        }.toString().toByteArray(Charsets.UTF_8)
-
-        val conn = (docUrl.openConnection() as HttpURLConnection).apply {
-            requestMethod = "PATCH"
-            doOutput = true
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            setFixedLengthStreamingMode(body.size)
-            setRequestProperty("Content-Type", "application/json")
-            if (config.authToken.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer ${config.authToken}")
-            }
-        }
-        try {
-            conn.outputStream.use { it.write(body) }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                throw IllegalStateException("Firestore status PATCH HTTP $code")
             }
         } finally {
             conn.disconnect()
@@ -300,10 +214,7 @@ class UploadJobService : JobService() {
         return if (level >= 0 && scale > 0) (level * 100) / scale else -1
     }
 
-    private fun fsString(v: String) = JSONObject().put("stringValue", v)
-    private fun fsInt(v: Long) = JSONObject().put("integerValue", v.toString())
-    private fun fsBool(v: Boolean) = JSONObject().put("booleanValue", v)
-    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+    private fun enc(s: String) = URLEncoder.encode(s, Charsets.UTF_8)
 
     companion object {
         private const val TAG = "UploadJobService"
@@ -327,7 +238,7 @@ class UploadJobService : JobService() {
         }
 
         fun scheduleWifiUpload(context: Context) {
-            val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+            val scheduler = context.getSystemService(JobScheduler::class.java)
             val job = JobInfo.Builder(JOB_ID, ComponentName(context, UploadJobService::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
                 .setBackoffCriteria(30_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)

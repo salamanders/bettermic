@@ -3,7 +3,6 @@ package com.bettermic.recorder
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -20,7 +19,6 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.provider.Settings
-import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
@@ -30,11 +28,8 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 
@@ -49,7 +44,6 @@ class MainActivity : Activity() {
     private lateinit var setupPanel: LinearLayout
     private lateinit var statusHeader: TextView
     private lateinit var btnSyncNow: Button
-    private lateinit var btnUploadSettings: Button
     private lateinit var chkStageVideo: CheckBox
     private lateinit var previewContainer: FrameLayout
     private lateinit var cameraPreview: TextureView
@@ -90,7 +84,6 @@ class MainActivity : Activity() {
         setupPanel = findViewById(R.id.setupPanel)
         statusHeader = findViewById(R.id.statusHeader)
         btnSyncNow = findViewById(R.id.btnSyncNow)
-        btnUploadSettings = findViewById(R.id.btnUploadSettings)
         chkStageVideo = findViewById(R.id.chkStageVideo)
         previewContainer = findViewById(R.id.previewContainer)
         cameraPreview = findViewById(R.id.cameraPreview)
@@ -204,8 +197,6 @@ class MainActivity : Activity() {
                 beginRecording()
             }
         }
-
-        btnUploadSettings.setOnClickListener { showUploadSettingsDialog() }
 
         btnSyncNow.setOnClickListener {
             UploadJobService.scheduleWifiUpload(this)
@@ -388,53 +379,19 @@ class MainActivity : Activity() {
         previewHandler = null
     }
 
-    private fun showUploadSettingsDialog() {
-        val current = UploadConfig.load(this)
-        val view = LayoutInflater.from(this).inflate(R.layout.dialog_upload_settings, null)
-        val etPhone = view.findViewById<EditText>(R.id.etPhoneLabel).apply { setText(current.phoneId) }
-        val rgMode = view.findViewById<RadioGroup>(R.id.rgUploadMode)
-        val rbLocal = view.findViewById<RadioButton>(R.id.rbLocalDropbox)
-        val rbFirebase = view.findViewById<RadioButton>(R.id.rbFirebase)
-        val etLocal = view.findViewById<EditText>(R.id.etLocalUrl).apply { setText(current.localDropboxUrl) }
-        val etBucket = view.findViewById<EditText>(R.id.etFirebaseBucket).apply { setText(current.firebaseBucket) }
-        val etProj = view.findViewById<EditText>(R.id.etFirebaseProjectId).apply { setText(current.firebaseProjectId) }
-        val etToken = view.findViewById<EditText>(R.id.etAuthToken).apply { setText(current.authToken) }
-
-        if (current.mode == UploadConfig.Mode.FIREBASE) rbFirebase.isChecked = true else rbLocal.isChecked = true
-
-        AlertDialog.Builder(this)
-            .setTitle("Wi-Fi Dropbox Target")
-            .setView(view)
-            .setPositiveButton("Save") { _, _ ->
-                val mode = if (rgMode.checkedRadioButtonId == R.id.rbFirebase) {
-                    UploadConfig.Mode.FIREBASE
-                } else {
-                    UploadConfig.Mode.LOCAL_DROPBOX
-                }
-                val updated = UploadConfig(
-                    phoneId = etPhone.text.toString().ifBlank { UploadConfig.defaultPhoneId(this) },
-                    mode = mode,
-                    localDropboxUrl = etLocal.text.toString().ifBlank { UploadConfig.DEFAULT_LOCAL_URL },
-                    firebaseBucket = etBucket.text.toString(),
-                    firebaseProjectId = etProj.text.toString(),
-                    authToken = etToken.text.toString()
-                )
-                UploadConfig.save(this, updated)
-                UploadJobService.scheduleWifiUpload(this)
-                refreshHeader()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
     private fun refreshHeader() {
-        val config = UploadConfig.load(this)
+        val phoneId = LanDropboxDiscovery.phoneId(this)
+        val lastUrl = LanDropboxDiscovery.lastDropboxUrl(this)
         val pending = UploadJobService.listPendingSessionDirs(UploadJobService.sessionsDir(this)).size
         val batt = readBatteryPct()
         val airplane = Settings.Global.getInt(contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
         val modeTag = if (airplane) "Airplane ON" else "Wi-Fi/Radios ON"
-        statusHeader.text = "${config.phoneId} • $batt% • $modeTag • Pending: $pending"
-        uploadDetailText.text = config.summaryText()
+        statusHeader.text = "$phoneId • $batt% • $modeTag • Pending: $pending"
+        uploadDetailText.text = if (lastUrl != null) {
+            getString(R.string.dropbox_last_summary, lastUrl)
+        } else {
+            getString(R.string.dropbox_auto_summary, LanDropboxDiscovery.DEFAULT_PORT)
+        }
     }
 
     private fun readBatteryPct(): Int {

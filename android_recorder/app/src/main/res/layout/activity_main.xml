@@ -34,22 +34,10 @@
                 android:id="@+id/btnSyncNow"
                 android:layout_width="wrap_content"
                 android:layout_height="36dp"
-                android:layout_marginEnd="8dp"
                 android:backgroundTint="@color/surface_dark"
                 android:minWidth="0dp"
                 android:paddingHorizontal="12dp"
                 android:text="@string/sync_now"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp" />
-
-            <Button
-                android:id="@+id/btnUploadSettings"
-                android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:backgroundTint="@color/surface_dark"
-                android:minWidth="0dp"
-                android:paddingHorizontal="12dp"
-                android:text="@string/upload_settings"
                 android:textColor="@color/text_primary"
                 android:textSize="12sp" />
         </LinearLayout>

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Installs the BetterMic APK, applies Pixel 4 battery-saving prep, and optionally pushes a shared
-# upload_config.json to every Pixel 4 connected over USB in parallel.
+# Installs the BetterMic APK and applies Pixel 4 battery-saving prep to every Pixel 4
+# connected over USB in parallel.
 #
 # Usage:
-#   ./tools/deploy_fleet.sh [--dedicated] [path/to/app-debug.apk] [path/to/upload_config.json]
+#   ./tools/deploy_fleet.sh [--dedicated] [path/to/app-debug.apk]
 #
 # --dedicated also disables Pixel Ambient Services ("Now Playing" always-on song recognizer)
 # and enables Android Battery Saver (BetterMic stays whitelisted in ForegroundService).
@@ -19,7 +19,6 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 APK_PATH="${1:-$ROOT_DIR/app/build/outputs/apk/debug/app-debug.apk}"
-CONFIG_PATH="${2:-}"
 PKG="com.bettermic.recorder"
 
 if [[ ! -f "$APK_PATH" ]]; then
@@ -81,12 +80,6 @@ prep_device() {
     adb -s "$serial" shell settings put global low_power 1 || true
   fi
 
-  if [[ -n "$CONFIG_PATH" && -f "$CONFIG_PATH" ]]; then
-    local dest="/sdcard/Android/data/$PKG/files/upload_config.json"
-    adb -s "$serial" shell mkdir -p "/sdcard/Android/data/$PKG/files"
-    adb -s "$serial" push "$CONFIG_PATH" "$dest" >/dev/null
-    echo "[$serial] Pushed upload_config.json"
-  fi
   echo "[$serial] READY"
 }
 
