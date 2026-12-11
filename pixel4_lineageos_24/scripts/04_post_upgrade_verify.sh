@@ -9,6 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/_common.sh"
 
 EXPLICIT_SERIAL=""
+NO_GAPPS=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -16,6 +17,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -lt 2 ] && { echo "ERROR: $1 requires a serial." >&2; exit 2; }
       EXPLICIT_SERIAL="$2"
       shift 2
+      ;;
+    --no-gapps)
+      NO_GAPPS=1
+      shift
       ;;
     -h|--help)
       cat <<'EOF'
@@ -26,6 +31,7 @@ and MindTheGapps 17 on a Pixel 4 (flame) and saves a device_snapshot_after_<seri
 
 Options:
   -s, --serial <serial>  Target ADB device serial (auto-detected if 1 device connected).
+  --no-gapps             Skip MindTheGapps presence check (for non-GApps builds).
   -h, --help             Show this help message.
 EOF
       exit 0
@@ -112,9 +118,11 @@ else
   warn "Bluetooth Audio AIDL HAL not matched in lshal/service list (check $(basename "$OUT_FILE"))"
 fi
 
-if printf "%s\n" "$ALL_PKGS" | grep -qx "package:com.google.android.gms" && \
-   printf "%s\n" "$ALL_PKGS" | grep -qx "package:com.android.vending" && \
-   adb -s "$ADB_SERIAL" shell test -f /system/addon.d/30-gapps.sh </dev/null 2>/dev/null; then
+if [ "$NO_GAPPS" -eq 1 ]; then
+  echo "  [INFO] MindTheGapps check skipped (--no-gapps)"
+elif printf "%s\n" "$ALL_PKGS" | grep -qx "package:com.google.android.gms" && \
+     printf "%s\n" "$ALL_PKGS" | grep -qx "package:com.android.vending" && \
+     adb -s "$ADB_SERIAL" shell test -f /system/addon.d/30-gapps.sh </dev/null 2>/dev/null; then
   pass "MindTheGapps active (GmsCore + Play Store + /system/addon.d/30-gapps.sh)"
 else
   fail "MindTheGapps components missing (check GmsCore / Play Store / 30-gapps.sh)"
