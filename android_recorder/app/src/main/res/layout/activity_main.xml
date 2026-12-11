@@ -1,15 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/rootContainer"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="@color/oled_black">
+<merge xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Ready / Setup UI (hidden completely once recording begins) -->
     <LinearLayout
         android:id="@+id/setupPanel"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:fitsSystemWindows="true"
         android:orientation="vertical"
         android:padding="16dp">
 
@@ -26,14 +23,14 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="Phone -- • Battery --% • Pending: 0"
+                android:text="@string/status_header_placeholder"
                 android:textColor="@color/text_secondary"
                 android:textSize="13sp" />
 
             <Button
                 android:id="@+id/btnSyncNow"
                 android:layout_width="wrap_content"
-                android:layout_height="36dp"
+                android:layout_height="48dp"
                 android:backgroundTint="@color/surface_dark"
                 android:minWidth="0dp"
                 android:paddingHorizontal="12dp"
@@ -79,7 +76,7 @@
                 android:background="#AA000000"
                 android:paddingHorizontal="8dp"
                 android:paddingVertical="4dp"
-                android:text="Front 90° Wide • −2 EV Spotlight Lock"
+                android:text="@string/preview_overlay_label"
                 android:textColor="@color/text_primary"
                 android:textSize="12sp" />
         </FrameLayout>
@@ -152,7 +149,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginBottom="20dp"
                 android:gravity="center"
-                android:text="REC 00:00 • 0 MB"
+                android:text="@string/blackout_status_placeholder"
                 android:textColor="@color/dim_text"
                 android:textSize="16sp" />
 
@@ -167,4 +164,4 @@
                 android:textStyle="bold" />
         </LinearLayout>
     </FrameLayout>
-</FrameLayout>
+</merge>

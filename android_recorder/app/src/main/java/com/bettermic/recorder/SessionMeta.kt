@@ -55,7 +55,7 @@ object SessionMeta {
         put("androidVersion", androidVersion)
         put("startWallTimeMs", startWallTimeMs)
         put("stopWallTimeMs", stopWallTimeMs)
-        put("durationSec", ((stopWallTimeMs - startWallTimeMs).coerceAtLeast(0L)) / 1000.0)
+        put("durationSec", (stopWallTimeMs - startWallTimeMs).coerceAtLeast(0L) / 1000.0)
         put("startBootTimeNs", startBootTimeNs)
         put("airplaneModeOn", airplaneModeOn)
         put("startBatteryPct", startBatteryPct)

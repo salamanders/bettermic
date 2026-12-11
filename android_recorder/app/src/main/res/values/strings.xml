@@ -6,9 +6,26 @@
     <string name="hold_to_stop">HOLD 2 SECONDS TO STOP</string>
     <string name="mount_hint">Mount horizontally (landscape) so Top + Bottom mics stay clear. Use Airplane Mode during the show.</string>
     <string name="sync_now">Sync Now</string>
-    <string name="dropbox_auto_summary">Auto-upload: LAN Wi-Fi Dropbox (auto-scan port %1$d)</string>
-    <string name="dropbox_last_summary">Auto-upload: %1$s (LAN auto-scan)</string>
     <string name="notif_channel_name">BetterMic Recording</string>
     <string name="notif_recording_title">BetterMic recording raw audio</string>
     <string name="notif_recording_text">48 kHz 24-bit stereo UNPROCESSED active</string>
+    <string name="notif_recording_video_text">48 kHz 24-bit stereo + front wide 4 fps video</string>
+    <string name="status_header_placeholder">Phone — • Battery —% • Pending: 0</string>
+    <string name="status_header_format">%1$s • %2$d%% • %3$s • Pending: %4$d</string>
+    <string name="mode_airplane_on">Airplane ON</string>
+    <string name="mode_radios_on">Wi-Fi/Radios ON</string>
+    <string name="preview_overlay_label">Front 90° Wide • −2 EV Spotlight Lock</string>
+    <string name="blackout_status_placeholder">REC 00:00 • 0 MB</string>
+    <string name="blackout_status_audio">REC %1$02d:%2$02d • %3$d MB%4$s</string>
+    <string name="blackout_status_video">REC %1$02d:%2$02d • %3$d MB • %4$s%5$s</string>
+    <plurals name="video_frames_count">
+        <item quantity="one">%d frame</item>
+        <item quantity="other">%d frames</item>
+    </plurals>
+    <string name="holding_to_stop">HOLDING…</string>
+    <string name="toast_mic_required">Microphone permission is required.</string>
+    <string name="toast_cam_denied">Camera permission denied; recording audio only.</string>
+    <string name="toast_upload_queued">Wi-Fi upload queued for pending recordings.</string>
+    <string name="dropbox_auto_summary">Auto-upload: LAN Wi-Fi Dropbox (auto-scan port %1$d)</string>
+    <string name="dropbox_last_summary">Auto-upload: %1$s (LAN auto-scan)</string>
 </resources>

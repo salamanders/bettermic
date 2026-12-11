@@ -3,7 +3,6 @@ package com.bettermic.recorder
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
@@ -12,8 +11,9 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.os.BatteryManager
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -76,7 +76,6 @@ class MainActivity : Activity() {
         mainHandler.post { renderRecordingState(st) }
     }
 
-    @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -132,13 +131,13 @@ class MainActivity : Activity() {
         val micGranted = hasPermission(Manifest.permission.RECORD_AUDIO)
         val camGranted = hasPermission(Manifest.permission.CAMERA)
         if (pendingStartAfterPermissions && !micGranted) {
-            Toast.makeText(this, "Microphone permission is required.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, R.string.toast_mic_required, Toast.LENGTH_LONG).show()
             pendingStartAfterPermissions = false
             return
         }
         if (chkStageVideo.isChecked && !camGranted) {
             chkStageVideo.isChecked = false
-            Toast.makeText(this, "Camera permission denied; recording audio only.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.toast_cam_denied, Toast.LENGTH_SHORT).show()
         } else if (chkStageVideo.isChecked && !RecorderForegroundService.currentState.isRecording) {
             startPreviewIfReady()
         }
@@ -185,9 +184,7 @@ class MainActivity : Activity() {
             if (chkStageVideo.isChecked && !hasPermission(Manifest.permission.CAMERA)) {
                 needed.add(Manifest.permission.CAMERA)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
-            ) {
+            if (!hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
                 needed.add(Manifest.permission.POST_NOTIFICATIONS)
             }
             if (needed.isNotEmpty()) {
@@ -200,7 +197,7 @@ class MainActivity : Activity() {
 
         btnSyncNow.setOnClickListener {
             UploadJobService.scheduleWifiUpload(this)
-            Toast.makeText(this, "Wi-Fi upload queued for pending recordings.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.toast_upload_queued, Toast.LENGTH_SHORT).show()
             refreshHeader()
         }
 
@@ -215,7 +212,7 @@ class MainActivity : Activity() {
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     mainHandler.removeCallbacks(hideBlackoutControlsRunnable)
-                    btnHoldToStop.text = "HOLDING..."
+                    btnHoldToStop.text = getString(R.string.holding_to_stop)
                     mainHandler.postDelayed(stopHoldRunnable, 2_000L)
                     true
                 }
@@ -236,10 +233,17 @@ class MainActivity : Activity() {
             val mm = st.elapsedSec / 60
             val ss = st.elapsedSec % 60
             val mb = st.audioBytes / (1024 * 1024)
-            val vidPart = if (st.videoEnabled) " • ${st.videoFrames} frames" else ""
             val errPart = if (st.statusNote.isNotBlank()) "\n${st.statusNote}" else ""
-            blackoutStatusText.text =
-                "REC %02d:%02d • %d MB%s%s".format(mm, ss, mb, vidPart, errPart)
+            blackoutStatusText.text = if (st.videoEnabled) {
+                val framesText = resources.getQuantityString(
+                    R.plurals.video_frames_count,
+                    st.videoFrames,
+                    st.videoFrames
+                )
+                getString(R.string.blackout_status_video, mm, ss, mb, framesText, errPart)
+            } else {
+                getString(R.string.blackout_status_audio, mm, ss, mb, errPart)
+            }
         } else {
             exitBlackoutUi()
             refreshHeader()
@@ -294,24 +298,13 @@ class MainActivity : Activity() {
     }
 
     private fun setImmersiveMode(enabled: Boolean) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val controller = window.insetsController ?: return
-            if (enabled) {
-                controller.systemBarsBehavior =
-                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-            } else {
-                controller.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-            }
+        val controller = window.insetsController ?: return
+        if (enabled) {
+            controller.systemBarsBehavior =
+                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
         } else {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = if (enabled) {
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-                    View.SYSTEM_UI_FLAG_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-            } else {
-                View.SYSTEM_UI_FLAG_VISIBLE
-            }
+            controller.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
         }
     }
 
@@ -320,7 +313,7 @@ class MainActivity : Activity() {
         if (previewCamera != null || !cameraPreview.isAvailable) return
         if (!hasPermission(Manifest.permission.CAMERA)) return
 
-        val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val cm = getSystemService(CameraManager::class.java)
         val frontId = FrontWideVideoRecorder.findFrontCameraId(cm) ?: return
         val chars = cm.getCameraCharacteristics(frontId)
         val aeComp = FrontWideVideoRecorder.computeSpotlightAeComp(chars, FrontWideVideoRecorder.TARGET_EV_OFFSET)
@@ -335,9 +328,10 @@ class MainActivity : Activity() {
                     val st = cameraPreview.surfaceTexture ?: return
                     st.setDefaultBufferSize(1280, 720)
                     val surface = Surface(st)
-                    @Suppress("DEPRECATION")
-                    camera.createCaptureSession(
-                        listOf(surface),
+                    val sessionConfig = SessionConfiguration(
+                        SessionConfiguration.SESSION_REGULAR,
+                        listOf(OutputConfiguration(surface)),
+                        { runnable -> previewHandler?.post(runnable) },
                         object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(session: CameraCaptureSession) {
                                 previewSession = session
@@ -350,9 +344,9 @@ class MainActivity : Activity() {
                                 runCatching { session.setRepeatingRequest(req, null, previewHandler) }
                             }
                             override fun onConfigureFailed(session: CameraCaptureSession) = Unit
-                        },
-                        previewHandler
+                        }
                     )
+                    camera.createCaptureSession(sessionConfig)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
@@ -385,8 +379,8 @@ class MainActivity : Activity() {
         val pending = UploadJobService.listPendingSessionDirs(UploadJobService.sessionsDir(this)).size
         val batt = readBatteryPct()
         val airplane = Settings.Global.getInt(contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
-        val modeTag = if (airplane) "Airplane ON" else "Wi-Fi/Radios ON"
-        statusHeader.text = "$phoneId • $batt% • $modeTag • Pending: $pending"
+        val modeTag = getString(if (airplane) R.string.mode_airplane_on else R.string.mode_radios_on)
+        statusHeader.text = getString(R.string.status_header_format, phoneId, batt, modeTag, pending)
         uploadDetailText.text = if (lastUrl != null) {
             getString(R.string.dropbox_last_summary, lastUrl)
         } else {

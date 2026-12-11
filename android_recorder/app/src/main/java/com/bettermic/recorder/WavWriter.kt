@@ -14,10 +14,10 @@ import kotlin.math.roundToInt
  * by default) so an aging battery dying mid-performance still leaves a valid, readable WAV file.
  */
 class WavWriter(
-    val file: File,
-    val sampleRate: Int = 48_000,
-    val channels: Int = 2,
-    val bitsPerSample: Int = 24
+    file: File,
+    private val sampleRate: Int = 48_000,
+    private val channels: Int = 2,
+    private val bitsPerSample: Int = 24
 ) : Closeable {
 
     private val raf = RandomAccessFile(file, "rw")
@@ -53,7 +53,7 @@ class WavWriter(
         }
         var outIdx = 0
         if (bitsPerSample == 24) {
-            for (i in 0 until count) {
+            for (i in 0..<count) {
                 val clamped = samples[i].coerceIn(-1.0f, 1.0f)
                 val v = (clamped * 8_388_607.0f).roundToInt().coerceIn(-8_388_608, 8_388_607)
                 byteScratch[outIdx++] = (v and 0xFF).toByte()
@@ -61,7 +61,7 @@ class WavWriter(
                 byteScratch[outIdx++] = ((v ushr 16) and 0xFF).toByte()
             }
         } else {
-            for (i in 0 until count) {
+            for (i in 0..<count) {
                 val clamped = samples[i].coerceIn(-1.0f, 1.0f)
                 val v = (clamped * 32_767.0f).roundToInt().coerceIn(-32_768, 32_767)
                 byteScratch[outIdx++] = (v and 0xFF).toByte()
@@ -81,7 +81,7 @@ class WavWriter(
             byteScratch = ByteArray(needed)
         }
         var outIdx = 0
-        for (i in 0 until count) {
+        for (i in 0..<count) {
             val v = samples[i].toInt()
             byteScratch[outIdx++] = (v and 0xFF).toByte()
             byteScratch[outIdx++] = ((v ushr 8) and 0xFF).toByte()

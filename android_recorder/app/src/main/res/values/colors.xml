@@ -2,11 +2,9 @@
 <resources>
     <color name="oled_black">#000000</color>
     <color name="surface_dark">#141414</color>
-    <color name="surface_border">#2B2B2B</color>
     <color name="text_primary">#F2F2F2</color>
     <color name="text_secondary">#9E9E9E</color>
     <color name="accent_green">#1B873F</color>
-    <color name="accent_red">#C62828</color>
     <color name="dim_red">#441111</color>
     <color name="dim_text">#5A5A5A</color>
     <color name="accent_blue">#1A73E8</color>

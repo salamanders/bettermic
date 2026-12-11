@@ -34,7 +34,10 @@ object FlacEncoder {
         RandomAccessFile(wavFile, "r").use { raf ->
             val riff = ByteArray(12)
             raf.readFully(riff)
-            require(String(riff, 0, 4) == "RIFF" && String(riff, 8, 4) == "WAVE") {
+            require(
+                String(riff, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+                    String(riff, 8, 4, Charsets.US_ASCII) == "WAVE"
+            ) {
                 "Not a RIFF/WAVE file: ${wavFile.name}"
             }
             var sampleRate = 0
@@ -46,12 +49,12 @@ object FlacEncoder {
             val chunkHdr = ByteArray(8)
             while (raf.filePointer + 8 <= raf.length()) {
                 raf.readFully(chunkHdr)
-                val id = String(chunkHdr, 0, 4)
+                val id = String(chunkHdr, 0, 4, Charsets.US_ASCII)
                 val size = ByteBuffer.wrap(chunkHdr, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFF_FFFFL
                 val payloadPos = raf.filePointer
                 when (id) {
                     "fmt " -> {
-                        val fmt = ByteArray(size.toInt().coerceAtLeast(16))
+                        val fmt = ByteArray(16)
                         raf.readFully(fmt, 0, 16)
                         val bb = ByteBuffer.wrap(fmt).order(ByteOrder.LITTLE_ENDIAN)
                         val audioFormat = bb.short.toInt() and 0xFFFF
@@ -60,8 +63,7 @@ object FlacEncoder {
                         }
                         channels = bb.short.toInt() and 0xFFFF
                         sampleRate = bb.int
-                        bb.int // byteRate
-                        bb.short // blockAlign
+                        bb.position(bb.position() + 6) // skip byteRate (4) + blockAlign (2)
                         bitsPerSample = bb.short.toInt() and 0xFFFF
                     }
                     "data" -> {
@@ -186,8 +188,8 @@ object FlacEncoder {
     ) {
         var idx = 0
         if (bitsPerSample == 24) {
-            for (i in 0 until frames) {
-                for (c in 0 until channels) {
+            for (i in 0..<frames) {
+                for (c in 0..<channels) {
                     val b0 = raw[idx++].toInt() and 0xFF
                     val b1 = raw[idx++].toInt() and 0xFF
                     val b2 = raw[idx++].toInt() // signed high byte
@@ -195,8 +197,8 @@ object FlacEncoder {
                 }
             }
         } else {
-            for (i in 0 until frames) {
-                for (c in 0 until channels) {
+            for (i in 0..<frames) {
+                for (c in 0..<channels) {
                     val b0 = raw[idx++].toInt() and 0xFF
                     val b1 = raw[idx++].toInt() // signed high byte
                     outChannels[c][i] = (b1 shl 8) or b0
@@ -306,7 +308,7 @@ object FlacEncoder {
         bw.writeByte(crc8(headerBytes))
 
         // Encode each channel subframe
-        for (c in 0 until channels) {
+        for (c in 0..<channels) {
             encodeSubframe(bw, samples[c], blockSize, bitsPerSample)
         }
 
@@ -328,7 +330,7 @@ object FlacEncoder {
         // Check CONSTANT subframe (silence or flat DC)
         var isConstant = true
         val first = data[0]
-        for (i in 1 until n) {
+        for (i in 1..<n) {
             if (data[i] != first) {
                 isConstant = false
                 break
@@ -351,7 +353,7 @@ object FlacEncoder {
 
         for (order in 0..maxOrder) {
             var cost = 0L
-            for (i in order until n) {
+            for (i in order..<n) {
                 val pred = fixedPredict(data, i, order)
                 val r = data[i].toLong() - pred
                 residuals[i] = r
@@ -360,7 +362,7 @@ object FlacEncoder {
             if (cost < bestCost) {
                 bestCost = cost
                 bestOrder = order
-                System.arraycopy(residuals, 0, bestResiduals, 0, n)
+                residuals.copyInto(bestResiduals, 0, 0, n)
             }
         }
 
@@ -368,14 +370,14 @@ object FlacEncoder {
         val residualCount = n - bestOrder
         var sumFolded = 0L
         var maxFolded = 0L
-        for (i in bestOrder until n) {
+        for (i in bestOrder..<n) {
             val f = foldSigned(bestResiduals[i])
             sumFolded += f
             if (f > maxFolded) maxFolded = f
         }
 
         var k = 0
-        val avg = if (residualCount > 0) (sumFolded / residualCount) else 0L
+        val avg = if (residualCount > 0) sumFolded / residualCount else 0L
         while (k < 29 && (1L shl k) < avg) {
             k++
         }
@@ -387,7 +389,7 @@ object FlacEncoder {
         // Estimate bit cost of FIXED vs VERBATIM subframe
         var fixedBits = 8L + bestOrder.toLong() * bps + 2 + 4 + 5
         var overflow = false
-        for (i in bestOrder until n) {
+        for (i in bestOrder..<n) {
             val q = foldSigned(bestResiduals[i]) ushr k
             if (q > 4096L) {
                 overflow = true
@@ -402,7 +404,7 @@ object FlacEncoder {
             bw.writeBits(0, 1)
             bw.writeBits(0x01, 6)
             bw.writeBits(0, 1) // no wasted bits
-            for (i in 0 until n) {
+            for (i in 0..<n) {
                 bw.writeSignedBits(data[i], bps)
             }
             return
@@ -414,7 +416,7 @@ object FlacEncoder {
         bw.writeBits(0, 1) // no wasted bits
 
         // Warm-up samples
-        for (i in 0 until bestOrder) {
+        for (i in 0..<bestOrder) {
             bw.writeSignedBits(data[i], bps)
         }
 
@@ -424,7 +426,7 @@ object FlacEncoder {
         bw.writeBits(k, 5)
 
         val mask = (1L shl k) - 1L
-        for (i in bestOrder until n) {
+        for (i in bestOrder..<n) {
             val folded = foldSigned(bestResiduals[i])
             val q = (folded ushr k).toInt()
             val r = (folded and mask).toInt()
@@ -444,32 +446,32 @@ object FlacEncoder {
         else -> 0L
     }
 
-    private fun foldSigned(v: Long): Long = if (v >= 0L) (v shl 1) else ((-v shl 1) - 1L)
+    private fun foldSigned(v: Long): Long = if (v >= 0L) v shl 1 else (-v shl 1) - 1L
 
     private fun writeUtf8Long(bw: BitWriter, value: Long) {
         when {
             value < 0x80L -> bw.writeByte(value.toInt())
             value < 0x800L -> {
-                bw.writeByte((0xC0 or ((value ushr 6).toInt() and 0x1F)))
-                bw.writeByte((0x80 or (value.toInt() and 0x3F)))
+                bw.writeByte(0xC0 or ((value ushr 6).toInt() and 0x1F))
+                bw.writeByte(0x80 or (value.toInt() and 0x3F))
             }
             value < 0x10000L -> {
-                bw.writeByte((0xE0 or ((value ushr 12).toInt() and 0x0F)))
-                bw.writeByte((0x80 or ((value ushr 6).toInt() and 0x3F)))
-                bw.writeByte((0x80 or (value.toInt() and 0x3F)))
+                bw.writeByte(0xE0 or ((value ushr 12).toInt() and 0x0F))
+                bw.writeByte(0x80 or ((value ushr 6).toInt() and 0x3F))
+                bw.writeByte(0x80 or (value.toInt() and 0x3F))
             }
             value < 0x200000L -> {
-                bw.writeByte((0xF0 or ((value ushr 18).toInt() and 0x07)))
-                bw.writeByte((0x80 or ((value ushr 12).toInt() and 0x3F)))
-                bw.writeByte((0x80 or ((value ushr 6).toInt() and 0x3F)))
-                bw.writeByte((0x80 or (value.toInt() and 0x3F)))
+                bw.writeByte(0xF0 or ((value ushr 18).toInt() and 0x07))
+                bw.writeByte(0x80 or ((value ushr 12).toInt() and 0x3F))
+                bw.writeByte(0x80 or ((value ushr 6).toInt() and 0x3F))
+                bw.writeByte(0x80 or (value.toInt() and 0x3F))
             }
             else -> {
-                bw.writeByte((0xF8 or ((value ushr 24).toInt() and 0x03)))
-                bw.writeByte((0x80 or ((value ushr 18).toInt() and 0x3F)))
-                bw.writeByte((0x80 or ((value ushr 12).toInt() and 0x3F)))
-                bw.writeByte((0x80 or ((value ushr 6).toInt() and 0x3F)))
-                bw.writeByte((0x80 or (value.toInt() and 0x3F)))
+                bw.writeByte(0xF8 or ((value ushr 24).toInt() and 0x03))
+                bw.writeByte(0x80 or ((value ushr 18).toInt() and 0x3F))
+                bw.writeByte(0x80 or ((value ushr 12).toInt() and 0x3F))
+                bw.writeByte(0x80 or ((value ushr 6).toInt() and 0x3F))
+                bw.writeByte(0x80 or (value.toInt() and 0x3F))
             }
         }
     }
@@ -478,7 +480,7 @@ object FlacEncoder {
         var crc = 0
         for (b in bytes) {
             crc = crc xor (b.toInt() and 0xFF)
-            for (bit in 0 until 8) {
+            repeat(8) {
                 crc = if ((crc and 0x80) != 0) ((crc shl 1) xor 0x07) and 0xFF else (crc shl 1) and 0xFF
             }
         }
@@ -489,7 +491,7 @@ object FlacEncoder {
         var crc = 0
         for (b in bytes) {
             crc = crc xor ((b.toInt() and 0xFF) shl 8)
-            for (bit in 0 until 8) {
+            repeat(8) {
                 crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x8005) and 0xFFFF else (crc shl 1) and 0xFFFF
             }
         }
@@ -503,7 +505,7 @@ object FlacEncoder {
 
         fun writeBits(value: Int, count: Int) {
             if (count <= 0) return
-            val mask = if (count == 32) 0xFFFF_FFFFL else ((1L shl count) - 1L)
+            val mask = if (count == 32) 0xFFFF_FFFFL else (1L shl count) - 1L
             bitBuf = (bitBuf shl count) or (value.toLong() and mask)
             bitCount += count
             flushFullBytes()
@@ -545,7 +547,7 @@ object FlacEncoder {
                 bitCount -= 8
                 out.write(((bitBuf ushr bitCount) and 0xFFL).toInt())
             }
-            bitBuf = if (bitCount == 0) 0L else (bitBuf and ((1L shl bitCount) - 1L))
+            bitBuf = if (bitCount == 0) 0L else bitBuf and ((1L shl bitCount) - 1L)
         }
 
         fun toByteArray(): ByteArray = out.toByteArray()

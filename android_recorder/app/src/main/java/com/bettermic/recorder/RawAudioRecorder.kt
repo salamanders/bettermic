@@ -15,7 +15,6 @@ import android.media.AudioRecord
 import android.media.AudioTimestamp
 import android.media.MediaRecorder
 import android.os.BatteryManager
-import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
@@ -39,9 +38,7 @@ class RawAudioRecorder(
     private val context: Context,
     private val sessionDir: File
 ) {
-    data class Result(
-        val wavFile: File,
-        val timestampsCsv: File,
+    class Result(
         val audioSourceName: String,
         val sampleRate: Int,
         val channels: Int,
@@ -80,14 +77,13 @@ class RawAudioRecorder(
         return result
     }
 
-    @SuppressLint("MissingPermission")
     private fun recordLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         val wavFile = File(sessionDir, "audio.wav")
         val tsFile = File(sessionDir, "timestamps.csv")
 
         val gravitySampler = GravitySampler(context).apply { start() }
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val audioManager = context.getSystemService(AudioManager::class.java)
         val micDescriptions = describeBuiltInMics(audioManager)
 
         val setup = openBestAudioRecord(audioManager)
@@ -124,17 +120,19 @@ class RawAudioRecorder(
             var lastTsLogMs = 0L
 
             while (running.get()) {
-                val readCount = if (useFloat) {
-                    audioRecord.read(floatBuf!!, 0, floatBuf.size, AudioRecord.READ_BLOCKING)
+                val readCount = if (floatBuf != null) {
+                    audioRecord.read(floatBuf, 0, floatBuf.size, AudioRecord.READ_BLOCKING)
+                } else if (shortBuf != null) {
+                    audioRecord.read(shortBuf, 0, shortBuf.size, AudioRecord.READ_BLOCKING)
                 } else {
-                    audioRecord.read(shortBuf!!, 0, shortBuf.size, AudioRecord.READ_BLOCKING)
+                    0
                 }
 
                 if (readCount > 0) {
-                    if (useFloat) {
-                        writer.writeFloats(floatBuf!!, readCount)
-                    } else {
-                        writer.writeShorts(shortBuf!!, readCount)
+                    if (floatBuf != null) {
+                        writer.writeFloats(floatBuf, readCount)
+                    } else if (shortBuf != null) {
+                        writer.writeShorts(shortBuf, readCount)
                     }
                     bytesWrittenAtomic.set(writer.totalBytesWritten)
                 } else if (readCount < 0) {
@@ -169,8 +167,6 @@ class RawAudioRecorder(
 
             val gravity = gravitySampler.stop()
             result = Result(
-                wavFile = wavFile,
-                timestampsCsv = tsFile,
                 audioSourceName = sourceName,
                 sampleRate = SAMPLE_RATE,
                 channels = channels,
@@ -236,7 +232,7 @@ class RawAudioRecorder(
 
             if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
                 if (builtInMic != null) {
-                    rec.setPreferredDevice(builtInMic)
+                    rec.preferredDevice = builtInMic
                 }
                 Log.i(TAG, "Opened AudioRecord: source=$sourceName ch=$channels float=$useFloat buf=$targetBuf")
                 return RecordSetup(rec, sourceName, channels, useFloat)
@@ -248,11 +244,9 @@ class RawAudioRecorder(
 
     private fun describeBuiltInMics(audioManager: AudioManager): List<String> {
         val out = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            runCatching {
-                for (mic in audioManager.microphones) {
-                    out.add("id=${mic.id} desc=${mic.description} addr=${mic.address} loc=${mic.location} dir=${mic.directionality}")
-                }
+        runCatching {
+            for (mic in audioManager.microphones) {
+                out.add("id=${mic.id} desc=${mic.description} addr=${mic.address} loc=${mic.location} dir=${mic.directionality}")
             }
         }
         return out
@@ -269,7 +263,7 @@ class RawAudioRecorder(
 
     /** Captures average gravity vector over the first 3 seconds so offline code knows true vertical. */
     private class GravitySampler(context: Context) : SensorEventListener {
-        private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        private val sensorManager = context.getSystemService(SensorManager::class.java)
         private val sensor = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         private val sum = FloatArray(3)

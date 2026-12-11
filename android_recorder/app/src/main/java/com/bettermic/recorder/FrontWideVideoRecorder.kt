@@ -9,6 +9,8 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -43,8 +45,6 @@ class FrontWideVideoRecorder(
     private val sessionDir: File
 ) {
     data class Result(
-        val mp4File: File,
-        val framesCsv: File,
         val width: Int,
         val height: Int,
         val targetFps: Double,
@@ -79,16 +79,16 @@ class FrontWideVideoRecorder(
         get() = frameCounter.get()
 
     @SuppressLint("MissingPermission")
-    fun start(): Boolean {
-        if (!running.compareAndSet(false, true)) return true
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
         errorMessage = null
 
-        val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val cameraManager = context.getSystemService(CameraManager::class.java)
         val frontId = findFrontCameraId(cameraManager)
         if (frontId == null) {
             errorMessage = "No front camera available"
             running.set(false)
-            return false
+            return
         }
 
         val chars = cameraManager.getCameraCharacteristics(frontId)
@@ -149,12 +149,10 @@ class FrontWideVideoRecorder(
             }, cameraHandler)
 
             openLatch.await(4, TimeUnit.SECONDS)
-            return cameraDevice != null
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to start FrontWideVideoRecorder", t)
             errorMessage = t.message ?: t.javaClass.simpleName
             stop()
-            return false
         }
     }
 
@@ -162,9 +160,10 @@ class FrontWideVideoRecorder(
         val handler = cameraHandler ?: return
         val aeComp = computeSpotlightAeComp(chars, TARGET_EV_OFFSET)
 
-        @Suppress("DEPRECATION")
-        camera.createCaptureSession(
-            listOf(surface),
+        val sessionConfig = SessionConfiguration(
+            SessionConfiguration.SESSION_REGULAR,
+            listOf(OutputConfiguration(surface)),
+            { runnable -> handler.post(runnable) },
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
                     if (!running.get()) return
@@ -184,9 +183,9 @@ class FrontWideVideoRecorder(
                 override fun onConfigureFailed(session: CameraCaptureSession) {
                     errorMessage = "Camera2 session configure failed"
                 }
-            },
-            handler
+            }
         )
+        camera.createCaptureSession(sessionConfig)
     }
 
     private fun scheduleNextFrame(
@@ -332,8 +331,6 @@ class FrontWideVideoRecorder(
         cameraHandler = null
 
         return Result(
-            mp4File = File(sessionDir, "video.mp4"),
-            framesCsv = File(sessionDir, "video_frames.csv"),
             width = chosenWidth,
             height = chosenHeight,
             targetFps = TARGET_FPS,

@@ -5,7 +5,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
@@ -90,18 +89,14 @@ class RecorderForegroundService : Service() {
 
         videoEnabled = enableVideo
         val notif = buildNotification(enableVideo)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val fgsType = if (enableVideo) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            }
-            startForeground(NOTIF_ID, notif, fgsType)
+        val fgsType = if (enableVideo) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         } else {
-            startForeground(NOTIF_ID, notif)
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         }
+        startForeground(NOTIF_ID, notif, fgsType)
 
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val pm = getSystemService(PowerManager::class.java)
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BetterMic:RecordingWakeLock").apply {
             setReferenceCounted(false)
             acquire(6 * 60 * 60 * 1000L)
@@ -157,7 +152,7 @@ class RecorderForegroundService : Service() {
                 sessionId = sessionId,
                 phoneId = phoneId,
                 deviceModel = Build.MODEL,
-                androidVersion = Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT.toString(),
+                androidVersion = Build.VERSION.RELEASE.ifBlank { Build.VERSION.SDK_INT.toString() },
                 startWallTimeMs = startWallTimeMs,
                 stopWallTimeMs = stopWallTimeMs,
                 startBootTimeNs = startBootTimeNs,
@@ -199,7 +194,7 @@ class RecorderForegroundService : Service() {
     }
 
     private fun ensureNotificationChannel() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val nm = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
             getString(R.string.notif_channel_name),
@@ -220,7 +215,7 @@ class RecorderForegroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val text = if (withVideo) {
-            "48 kHz 24-bit stereo + front wide 4 fps video"
+            getString(R.string.notif_recording_video_text)
         } else {
             getString(R.string.notif_recording_text)
         }

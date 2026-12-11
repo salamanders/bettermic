@@ -20,10 +20,7 @@ class WavWriterTest {
         val writer = WavWriter(wavFile, sampleRate = 48_000, channels = 2, bitsPerSample = 24)
 
         val block = FloatArray(200) { idx ->
-            when {
-                idx % 2 == 0 -> 0.5f
-                else -> -0.25f
-            }
+            if (idx % 2 == 0) 0.5f else -0.25f
         }
         writer.writeFloats(block)
         writer.flushHeaderAndSync()
@@ -45,8 +42,8 @@ class WavWriterTest {
 
         // Verify signed 24-bit encoding of first stereo frame (L=+0.5, R=-0.25)
         val raw = wavFile.readBytes()
-        val l = ((raw[46].toInt()) shl 16) or ((raw[45].toInt() and 0xFF) shl 8) or (raw[44].toInt() and 0xFF)
-        val r = ((raw[49].toInt()) shl 16) or ((raw[48].toInt() and 0xFF) shl 8) or (raw[47].toInt() and 0xFF)
+        val l = (raw[46].toInt() shl 16) or ((raw[45].toInt() and 0xFF) shl 8) or (raw[44].toInt() and 0xFF)
+        val r = (raw[49].toInt() shl 16) or ((raw[48].toInt() and 0xFF) shl 8) or (raw[47].toInt() and 0xFF)
         assertTrue("Left channel near +0.5 full scale: $l", l in 4_194_300..4_194_310)
         assertTrue("Right channel near -0.25 full scale: $r", r in -2_097_156..-2_097_148)
     }
