@@ -1,6 +1,9 @@
 # Large ROM / GApps / partition binaries and generated wallpaper (auto-fetched / generated on demand)
 files/
 
+# Drop-in APKs for bulk installation (user-supplied)
+apks/
+
 # Device-specific snapshots & backups (contain device serials / user data — NEVER commit)
 device_snapshot_*.txt
 backups/

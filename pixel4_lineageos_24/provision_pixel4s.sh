@@ -2,11 +2,10 @@
 set -euo pipefail
 
 # provision_pixel4s.sh
-# Single-file, self-contained Pixel 4 (flame) LineageOS 24.0 + MindTheGapps 17 fleet provisioner.
-# Auto-discovers all plugged-in Pixel 4 devices over USB (ADB + fastboot), downloads & caches
-# binaries once, runs unattended phases first, guides any unavoidable recovery taps per phone,
-# silences UI/haptics, applies AMOLED pure-black + battery tweaks (Bluetooth OFF by default),
-# and runs post-upgrade verification.
+# Single-file Pixel 4 (flame) bulk fixer-upper & LineageOS 24.0 fleet provisioner.
+# Auto-discovers all USB Pixel 4 devices, downloads/caches ROM + GApps once, upgrades
+# or clean-installs, installs APKs + grants permissions + Doze-whitelists, silences
+# UI/DND/volumes/bloat, optimizes AMOLED/battery/radios, and verifies each phone.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FILES_DIR="$ROOT_DIR/files"
@@ -25,15 +24,20 @@ TRY_ADB_ROOT=0
 DISABLE_GOOGLE_APP=0
 OPEN_SETTINGS=0
 KEEP_BLUETOOTH=0
+KEEP_LOCATION=0
+KEEP_DND_OFF=0
+KEEP_VOLUMES=0
+KEEP_BLOAT=0
 STAY_AWAKE_USB=0
 SKIP_AIRPLANE=0
-DISABLE_LOCATION=0
 OPEN_WALLPAPER=0
 TIMEOUT_MS=60000
 CHARGE_LIMIT=90
+SKIP_APPS=0
 SKIP_QUIET_UI=0
 SKIP_BATTERY=0
 SKIP_VERIFY=0
+EXTRA_APKS=""
 FILTER_SERIAL=""
 ASSUME_YES=0
 
@@ -51,16 +55,28 @@ while [ "$#" -gt 0 ]; do
     --disable-google-app)     DISABLE_GOOGLE_APP=1; shift ;;
     --open-settings)          OPEN_SETTINGS=1; shift ;;
     --keep-bluetooth)         KEEP_BLUETOOTH=1; shift ;;
+    --keep-location)          KEEP_LOCATION=1; shift ;;
+    --keep-dnd-off)           KEEP_DND_OFF=1; shift ;;
+    --keep-volumes)           KEEP_VOLUMES=1; shift ;;
+    --keep-bloat)             KEEP_BLOAT=1; shift ;;
     --keep-awake-usb|--stay-awake-usb) STAY_AWAKE_USB=1; shift ;;
     --skip-airplane)          SKIP_AIRPLANE=1; shift ;;
-    --disable-location)       DISABLE_LOCATION=1; shift ;;
     --open-wallpaper)         OPEN_WALLPAPER=1; shift ;;
+    --apk)
+      [ "$#" -lt 2 ] && { echo "ERROR: --apk requires a path." >&2; exit 2; }
+      if [ -n "$EXTRA_APKS" ]; then
+        EXTRA_APKS="${EXTRA_APKS}"$'\n'"$2"
+      else
+        EXTRA_APKS="$2"
+      fi
+      shift 2 ;;
     --timeout-ms)
       [ "$#" -lt 2 ] && { echo "ERROR: --timeout-ms requires a value." >&2; exit 2; }
       TIMEOUT_MS="$2"; shift 2 ;;
     --charge-limit)
       [ "$#" -lt 2 ] && { echo "ERROR: --charge-limit requires a value." >&2; exit 2; }
       CHARGE_LIMIT="$2"; shift 2 ;;
+    --skip-apps)              SKIP_APPS=1; shift ;;
     --skip-quiet-ui)          SKIP_QUIET_UI=1; shift ;;
     --skip-battery)           SKIP_BATTERY=1; shift ;;
     --skip-verify)            SKIP_VERIFY=1; shift ;;
@@ -72,23 +88,19 @@ while [ "$#" -gt 0 ]; do
       cat <<'EOF'
 Usage: provision_pixel4s.sh [OPTIONS]
 
-Single-command provisioner for all connected USB Google Pixel 4 (flame) phones.
-Downloads & verifies LineageOS 24.0 + MindTheGapps 17 once, reuses files/ across
-phones, upgrades or clean-installs, silences UI/haptics, optimizes AMOLED/battery
-(Bluetooth OFF by default), and verifies each device.
-
-100% hands-free ("walk away"):
-  - Phones already on target LineageOS 24.0 -> configured & verified directly.
-  - Phones on an older 24.0 weekly build -> updated via 'adb reboot sideload-auto-reboot'.
-  - Non-GApps LineageOS phones with --no-gapps -> upgraded via 'sideload-auto-reboot'.
-
-Guided one phone at a time (wakes screen + rings terminal bell):
-  - Major LineageOS upgrades with MindTheGapps (Lineage Recovery requires confirming
-    the A/B slot reboot and tapping Yes on MindTheGapps' unsigned-addon prompt).
-  - Clean installs from stock Android 13 / non-LineageOS (fastboot + Format Data).
+Single-command bulk fixer-upper for all connected USB Google Pixel 4 (flame) phones:
+  1. Downloads & SHA-256 verifies LineageOS 24.0 + MindTheGapps 17 once (reuses files/).
+  2. Upgrades or clean-installs each Pixel 4 (unattended phase first, then guided).
+  3. Installs APKs (apks/*.apk, --apk <path>, and sibling android_recorder APK if built),
+     grants runtime permissions, and Doze-whitelists com.bettermic.recorder.
+  4. Silences haptics/UI sounds/DND/volumes/heads-up/LED and disables background bloat
+     (Google Search/-1 screen, hotword listeners, Wellbeing, Android Auto, etc.).
+  5. Applies AMOLED pure-black theme/wallpaper, 60 Hz cap, Bluetooth/Location/NFC off,
+     Airplane Mode + Wi-Fi on (when no SIM), and 90% Charging Control.
+  6. Runs post-upgrade verification & saves device_snapshot_after_<serial>.txt.
 
 Options:
-  --dry-run               Read-only fleet scan & preview of 05/06 settings (no changes).
+  --dry-run               Read-only fleet scan, APK check, & settings preview.
   --verify-only           Read-only post-upgrade verification on connected Pixel 4s.
   --latest                Query official LineageOS API v2 + MindTheGapps latest release.
   --no-gapps              Provision without MindTheGapps (enables unattended upgrades).
@@ -96,18 +108,22 @@ Options:
   --unattended-only       Run only zero-touch devices; skip guided phones.
   --backup                Save read-only ADB backup before flashing each phone.
   --include-android-data  With --backup, also pull /sdcard/Android/data.
-  --try-adb-root          Attempt 'adb root' (Rooted debugging) to patch Launcher3 (-1)
-                          and AOSP Keyboard prefs, then 'adb unroot'.
-  --disable-google-app    Non-root removal of Launcher3 -1 screen (disables Google app).
+  --apk <path>            Extra APK to install on every phone (repeatable).
+  --skip-apps             Skip APK installation, permission grant, & Doze whitelist.
+  --try-adb-root          Attempt 'adb root' (Rooted debugging) to patch app prefs.
+  --disable-google-app    Already enabled by bloat cleanup; kept for compatibility.
   --open-settings         If non-root, open Launcher3 & AOSP Keyboard settings on phone.
-  --keep-bluetooth        Keep Bluetooth ON instead of turning it off by default.
+  --keep-bloat            Do not disable Google Search/-1, hotword, Wellbeing, etc.
+  --keep-dnd-off          Do not enable Do Not Disturb (Total Silence).
+  --keep-volumes          Do not mute speaker volume streams to 0.
+  --keep-bluetooth        Keep Bluetooth ON instead of turning it off.
+  --keep-location         Keep Location ON instead of turning it off.
   --keep-awake-usb        Keep screen on while plugged into USB/AC (default: off).
   --skip-airplane         Skip Airplane Mode (cellular off) even when SIM is absent.
-  --disable-location      Also turn Location off (default: preserve Location).
   --open-wallpaper        Open Wallpaper picker after pushing pure_black_1080x2280.png.
   --timeout-ms <ms>       Screen timeout in ms (default: 60000).
   --charge-limit <pct>    LineageOS Charging Control cap % (default: 90).
-  --skip-quiet-ui         Skip quiet-UI / haptic / sound configuration.
+  --skip-quiet-ui         Skip quiet-UI / DND / bloat configuration.
   --skip-battery          Skip AMOLED / battery configuration.
   --skip-verify           Skip final verification & snapshot.
   -s, --serial <serial>   Restrict to one device serial instead of all USB Pixel 4s.
@@ -288,7 +304,7 @@ PY
   : > "$active_manifest"
 
   local rom_fn="" gapps_fn="" lin_ver="24.0" lin_date="" lin_patch=""
-  local kind col1 col2 col3 dest actual
+  local kind col1 col2 col3 dest
   while IFS=$'\t' read -r kind col1 col2 col3 <&3; do
     [ -z "$kind" ] && continue
     if [ "$kind" = "META" ]; then
@@ -356,6 +372,111 @@ ensure_artifacts() {
   fi
   download_latest_from_apis
   resolve_active_artifacts
+}
+
+# ------------------------------------------------------------
+# APK Resolution & Installation
+# ------------------------------------------------------------
+APK_LIST=""
+resolve_apk_list() {
+  APK_LIST=""
+  local cand="" f=""
+  add_apk() {
+    local p="$1"
+    [ -f "$p" ] || return 0
+    case "$APK_LIST" in
+      *"$p"*) return 0 ;;
+    esac
+    if [ -n "$APK_LIST" ]; then
+      APK_LIST="${APK_LIST}"$'\n'"${p}"
+    else
+      APK_LIST="$p"
+    fi
+  }
+
+  if [ -n "$EXTRA_APKS" ]; then
+    while IFS= read -r f <&3; do
+      [ -z "$f" ] && continue
+      if [ ! -f "$f" ]; then
+        echo "  [WARN] Specified --apk not found: $f" >&2
+      else
+        add_apk "$f"
+      fi
+    done 3<<EOF
+$EXTRA_APKS
+EOF
+  fi
+
+  if [ -d "$ROOT_DIR/apks" ]; then
+    for f in "$ROOT_DIR/apks/"*.apk; do
+      [ -f "$f" ] || continue
+      add_apk "$f"
+    done
+  fi
+
+  local rec_rel="" rec_dbg=""
+  for f in "$ROOT_DIR/../android_recorder/app/build/outputs/apk/release/"*.apk; do
+    [ -f "$f" ] || continue
+    rec_rel="$f"
+    break
+  done
+  rec_dbg="$ROOT_DIR/../android_recorder/app/build/outputs/apk/debug/app-debug.apk"
+  if [ -n "$rec_rel" ]; then
+    add_apk "$rec_rel"
+  elif [ -f "$rec_dbg" ]; then
+    add_apk "$rec_dbg"
+  fi
+}
+
+install_apps() {
+  local s="$1" dry="$2"
+  resolve_apk_list
+  echo "  [$s] Apps, Permissions & Doze Whitelist ($([ "$dry" -eq 1 ] && echo "DRY RUN" || echo "APPLY")):"
+
+  local apk
+  if [ -z "$APK_LIST" ]; then
+    echo "    [INFO]   No APKs found in --apk, apks/, or ../android_recorder/app/build/outputs/apk/"
+  else
+    while IFS= read -r apk <&3; do
+      [ -z "$apk" ] && continue
+      if [ "$dry" -eq 1 ]; then
+        echo "    [PLAN]   Would install (-r -g): $apk"
+      else
+        echo "    [INST]   adb install -r -g $(basename "$apk")"
+        adb -s "$s" install -r -g "$apk" </dev/null
+      fi
+    done 3<<EOF
+$APK_LIST
+EOF
+  fi
+
+  local has_rec=0 wl_status="no" perm
+  if adb -s "$s" shell pm list packages com.bettermic.recorder </dev/null 2>/dev/null | tr -d '\r' | grep -qx "package:com.bettermic.recorder"; then
+    has_rec=1
+  fi
+
+  if [ "$has_rec" -eq 1 ]; then
+    if adb -s "$s" shell dumpsys deviceidle whitelist </dev/null 2>/dev/null | tr -d '\r' | grep -qi "com.bettermic.recorder"; then
+      wl_status="yes"
+    fi
+    if [ "$dry" -eq 1 ]; then
+      echo "    [INFO]   com.bettermic.recorder installed; Doze whitelist=$wl_status (target: yes)"
+    else
+      for perm in \
+        android.permission.RECORD_AUDIO \
+        android.permission.CAMERA \
+        android.permission.POST_NOTIFICATIONS \
+        android.permission.ACCESS_LOCAL_NETWORK
+      do
+        adb -s "$s" shell pm grant com.bettermic.recorder "$perm" </dev/null >/dev/null 2>&1 || true
+      done
+      adb -s "$s" shell dumpsys deviceidle whitelist +com.bettermic.recorder </dev/null >/dev/null
+      adb -s "$s" shell cmd appops set com.bettermic.recorder RUN_ANY_IN_BACKGROUND allow </dev/null >/dev/null 2>&1 || true
+      echo "    [SET]    com.bettermic.recorder permissions granted + Doze whitelisted"
+    fi
+  else
+    echo "    [INFO]   com.bettermic.recorder not present on device"
+  fi
 }
 
 # ------------------------------------------------------------
@@ -611,7 +732,7 @@ wake_and_alert() {
 }
 
 # ------------------------------------------------------------
-# Quiet UI Configuration (inlined)
+# Quiet UI, DND, Volume Mute & Bloat Cleanup
 # ------------------------------------------------------------
 patch_bool_pref_as_root() {
   local s="$1" pref_file="$2" pref_key="$3" pref_val="$4"
@@ -663,14 +784,17 @@ system ring_vibration_intensity 0 Ring_vibration_intensity
 system dtmf_tone 0 Dial_pad_tones
 system lockscreen_sounds_enabled 0 Screen_locking_sounds
 system sound_effects_enabled 0 Touch_sounds
+system notification_light_pulse 0 Notification_LED_pulse
+system accelerometer_rotation 0 Lock_screen_rotation
 secure charging_sounds_enabled 0 Charging_sounds
 secure charging_vibration_enabled 0 Charging_vibration
 global power_sounds_enabled 0 Power/charging_sounds_(global)
 global dock_sounds_enabled 0 Dock_sounds
 global dock_sounds_enabled_when_accessbility 0 Dock_sounds_(accessibility)
 global emergency_tone 0 Emergency_tone
+global heads_up_notifications_enabled 0 Heads-up_popups
 "
-  echo "  [$s] Quiet UI ($([ "$dry" -eq 1 ] && echo "DRY RUN" || echo "APPLY")):"
+  echo "  [$s] Quiet UI, DND, Volumes & Bloat ($([ "$dry" -eq 1 ] && echo "DRY RUN" || echo "APPLY")):"
   local ns key target desc curr after
   while IFS=' ' read -r ns key target desc <&3; do
     [ -z "${ns:-}" ] && continue
@@ -690,8 +814,36 @@ global emergency_tone 0 Emergency_tone
 $os_settings
 EOF
 
-  local installed_pkgs kbd_pkg curr_op after_op
+  local dnd_now
+  dnd_now="$(adb -s "$s" shell settings get global zen_mode </dev/null 2>/dev/null | tr -d '\r')"
+  if [ "$KEEP_DND_OFF" -eq 0 ]; then
+    if [ "$dry" -eq 1 ]; then
+      echo "    [INFO]   DND zen_mode=${dnd_now:-0} -> on (Total Silence)"
+    else
+      adb -s "$s" shell cmd notification set_dnd on </dev/null >/dev/null
+      echo "    [SET]    DND enabled (cmd notification set_dnd on)"
+    fi
+  else
+    echo "    [SKIP]   DND unchanged (--keep-dnd-off, zen_mode=${dnd_now:-0})"
+  fi
+
+  if [ "$KEEP_VOLUMES" -eq 0 ]; then
+    if [ "$dry" -eq 1 ]; then
+      echo "    [INFO]   Speaker volume streams 1..5 -> 0 (system/ring/music/alarm/notification)"
+    else
+      local st
+      for st in 1 2 3 4 5; do
+        adb -s "$s" shell cmd media_session volume --stream "$st" --set 0 </dev/null >/dev/null 2>&1 || true
+      done
+      echo "    [SET]    Speaker volume streams 1..5 muted to 0"
+    fi
+  else
+    echo "    [SKIP]   Speaker volumes unchanged (--keep-volumes)"
+  fi
+
+  local installed_pkgs enabled_pkgs kbd_pkg curr_op after_op
   installed_pkgs="$(adb -s "$s" shell pm list packages </dev/null 2>/dev/null | tr -d '\r')"
+  enabled_pkgs="$(adb -s "$s" shell pm list packages -e </dev/null 2>/dev/null | tr -d '\r')"
   for kbd_pkg in com.android.inputmethod.latin com.google.android.inputmethod.latin; do
     if printf "%s\n" "$installed_pkgs" | grep -qx "package:$kbd_pkg"; then
       curr_op="$(adb -s "$s" shell cmd appops get "$kbd_pkg" VIBRATE </dev/null 2>/dev/null | tr -d '\r' | head -n 1 || true)"
@@ -705,13 +857,41 @@ EOF
     fi
   done
 
+  local bloat_pkgs="
+com.google.android.googlequicksearchbox
+com.android.hotwordenrollment.okgoogle
+com.android.hotwordenrollment.xgoogle
+com.google.android.apps.wellbeing
+com.google.android.projection.gearhead
+com.google.android.feedback
+com.android.printspooler
+com.android.bips
+"
+  local bpkg disabled_google=0
+  if [ "$KEEP_BLOAT" -eq 0 ]; then
+    for bpkg in $bloat_pkgs; do
+      if printf "%s\n" "$enabled_pkgs" | grep -qx "package:$bpkg"; then
+        if [ "$dry" -eq 1 ]; then
+          echo "    [CHANGE] Disable bloat package: $bpkg"
+        else
+          adb -s "$s" shell pm disable-user --user 0 "$bpkg" </dev/null >/dev/null 2>&1 || true
+          echo "    [SET]    Disabled $bpkg"
+          [ "$bpkg" = "com.google.android.googlequicksearchbox" ] && disabled_google=1
+        fi
+      fi
+    done
+    [ "$disabled_google" -eq 1 ] && adb -s "$s" shell am force-stop com.android.launcher3 </dev/null >/dev/null 2>&1 || true
+  else
+    echo "    [SKIP]   Background bloat packages kept (--keep-bloat)"
+  fi
+
   local uid_now elevated_root=0
   uid_now="$(adb -s "$s" shell id -u </dev/null 2>/dev/null | tr -d '\r')"
   if [ "$dry" -eq 1 ]; then
     if [ "$uid_now" = "0" ]; then
       echo "    [INFO]   ADB uid=0: live run can patch Launcher3 (-1) & AOSP Keyboard SharedPreferences."
     else
-      echo "    [INFO]   ADB uid=$uid_now: app-private prefs use --try-adb-root, --disable-google-app, or --open-settings."
+      echo "    [INFO]   ADB uid=$uid_now: AOSP Keyboard click sound uses --try-adb-root or --open-settings."
     fi
     return 0
   fi
@@ -725,14 +905,20 @@ EOF
     [ "$uid_now" = "0" ] && elevated_root=1
   fi
 
-  local need_launcher=1 need_keyboard=1 l_file l_res k_patched=0 k_file r1 r2
+  local need_launcher=0 need_keyboard=1 l_file l_res k_patched=0 k_file r1 r2
+  if [ "$KEEP_BLOAT" -eq 1 ] && [ "$DISABLE_GOOGLE_APP" -eq 0 ]; then
+    need_launcher=1
+  fi
+
   if [ "$uid_now" = "0" ]; then
-    l_file="/data/data/com.android.launcher3/shared_prefs/com.android.launcher3.prefs.xml"
-    l_res="$(patch_bool_pref_as_root "$s" "$l_file" "pref_enable_minus_one" "false")"
-    if [ "$l_res" = "PATCHED" ]; then
-      adb -s "$s" shell am force-stop com.android.launcher3 </dev/null
-      echo "    [PATCH]  Launcher3 pref_enable_minus_one=false"
-      need_launcher=0
+    if [ "$need_launcher" -eq 1 ]; then
+      l_file="/data/data/com.android.launcher3/shared_prefs/com.android.launcher3.prefs.xml"
+      l_res="$(patch_bool_pref_as_root "$s" "$l_file" "pref_enable_minus_one" "false")"
+      if [ "$l_res" = "PATCHED" ]; then
+        adb -s "$s" shell am force-stop com.android.launcher3 </dev/null
+        echo "    [PATCH]  Launcher3 pref_enable_minus_one=false"
+        need_launcher=0
+      fi
     fi
     for k_file in \
       "/data/user_de/0/com.android.inputmethod.latin/shared_prefs/com.android.inputmethod.latin_preferences.xml" \
@@ -755,19 +941,17 @@ EOF
       adb -s "$s" unroot </dev/null >/dev/null 2>&1 || true
       adb -s "$s" wait-for-device
     fi
-  elif [ "$DISABLE_GOOGLE_APP" -eq 1 ]; then
+  elif [ "$DISABLE_GOOGLE_APP" -eq 1 ] && [ "$need_launcher" -eq 1 ]; then
     if printf "%s\n" "$installed_pkgs" | grep -qx "package:com.google.android.googlequicksearchbox"; then
       adb -s "$s" shell pm disable-user --user 0 com.google.android.googlequicksearchbox </dev/null
       adb -s "$s" shell am force-stop com.android.launcher3 </dev/null
-      echo "    [SET]    Disabled com.google.android.googlequicksearchbox (removes Launcher3 -1 screen)"
-      need_launcher=0
-    else
-      need_launcher=0
+      echo "    [SET]    Disabled com.google.android.googlequicksearchbox"
     fi
+    need_launcher=0
   fi
 
   if [ "$need_launcher" -eq 1 ] || [ "$need_keyboard" -eq 1 ]; then
-    [ "$need_launcher" -eq 1 ] && echo "    [NOTE]   Launcher3 -1 screen: Home settings -> Show Google App OFF (or use --try-adb-root / --disable-google-app)"
+    [ "$need_launcher" -eq 1 ] && echo "    [NOTE]   Launcher3 -1 screen: Home settings -> Show Google App OFF (or omit --keep-bloat)"
     [ "$need_keyboard" -eq 1 ] && echo "    [NOTE]   AOSP Keyboard click sound: Preferences -> Sound on keypress OFF (or use --try-adb-root)"
     if [ "$OPEN_SETTINGS" -eq 1 ]; then
       if [ "$need_launcher" -eq 1 ]; then
@@ -785,7 +969,7 @@ EOF
 }
 
 # ------------------------------------------------------------
-# Battery & AMOLED Configuration (inlined; Bluetooth OFF by default)
+# Battery, Radios & AMOLED Configuration
 # ------------------------------------------------------------
 generate_black_png() {
   mkdir -p "$FILES_DIR"
@@ -809,7 +993,7 @@ PY
 
 configure_battery() {
   local s="$1" dry="$2"
-  echo "  [$s] Battery & AMOLED ($([ "$dry" -eq 1 ] && echo "DRY RUN" || echo "APPLY")):"
+  echo "  [$s] Battery, Radios & AMOLED ($([ "$dry" -eq 1 ] && echo "DRY RUN" || echo "APPLY")):"
 
   local black_overlay wallpaper_dim
   black_overlay="$(adb -s "$s" shell cmd overlay list </dev/null 2>/dev/null | grep "org.lineageos.overlay.customization.blacktheme" | head -n 1 | tr -d '\r' || true)"
@@ -854,7 +1038,7 @@ global transition_animation_scale 0.5 Transition_animation_scale
 global animator_duration_scale 0.5 Animator_duration_scale
 global stay_on_while_plugged_in $stay_val Stay_awake_while_plugged_in
 "
-  if [ "$DISABLE_LOCATION" -eq 1 ]; then
+  if [ "$KEEP_LOCATION" -eq 0 ]; then
     batt_settings="${batt_settings}
 secure location_mode 0 Disable_Location"
   fi
@@ -931,7 +1115,7 @@ EOF
 }
 
 # ------------------------------------------------------------
-# Post-Upgrade Verification (inlined)
+# Post-Upgrade Verification
 # ------------------------------------------------------------
 verify_device() {
   local s="$1"
@@ -942,7 +1126,7 @@ verify_device() {
   vfail() { f=$((f + 1)); printf "    [FAIL] %s\n" "$1"; }
 
   echo "  [$s] Post-Upgrade Verification (Read-Only):"
-  local dev_code lineage_ver android_rel android_sdk sec_patch kernel_rel slot_suffix features lshal_out svc_list user_pkgs all_pkgs
+  local dev_code lineage_ver android_rel android_sdk sec_patch kernel_rel slot_suffix features lshal_out svc_list user_pkgs all_pkgs bt_val nfc_val cc_enabled
   dev_code="$(adb -s "$s" shell getprop ro.product.device </dev/null 2>/dev/null | tr -d '\r')"
   lineage_ver="$(adb -s "$s" shell getprop ro.lineage.version </dev/null 2>/dev/null | tr -d '\r')"
   android_rel="$(adb -s "$s" shell getprop ro.build.version.release </dev/null 2>/dev/null | tr -d '\r')"
@@ -997,6 +1181,27 @@ verify_device() {
     vfail "MindTheGapps components missing"
   fi
 
+  if printf "%s\n" "$user_pkgs" | grep -qx "package:com.bettermic.recorder"; then
+    if adb -s "$s" shell dumpsys deviceidle whitelist </dev/null 2>/dev/null | tr -d '\r' | grep -qi "com.bettermic.recorder"; then
+      vpass "com.bettermic.recorder installed and Doze-whitelisted"
+    else
+      vwarn "com.bettermic.recorder installed, not in Doze whitelist"
+    fi
+  else
+    echo "    [INFO] com.bettermic.recorder not installed"
+  fi
+
+  bt_val="$(adb -s "$s" shell settings get global bluetooth_on </dev/null 2>/dev/null | tr -d '\r')"
+  if [ "$KEEP_BLUETOOTH" -eq 0 ]; then
+    [ "$bt_val" = "0" ] && vpass "Bluetooth OFF (bluetooth_on=0)" || vwarn "Bluetooth is '$bt_val' (expected 0)"
+  fi
+
+  nfc_val="$(adb -s "$s" shell dumpsys nfc </dev/null 2>/dev/null | awk -F= '/mState=/ {print $2; exit}' | tr -d '\r' || true)"
+  [ "$nfc_val" = "off" ] && vpass "NFC OFF (mState=off)" || vwarn "NFC state is '${nfc_val:-unknown}'"
+
+  cc_enabled="$(adb -s "$s" shell dumpsys lineagehealth </dev/null 2>/dev/null | awk -F': ' '/Enabled:/ {print $2; exit}' | tr -d '\r' || true)"
+  [ "$cc_enabled" = "true" ] && vpass "Charging Control active" || vwarn "Charging Control Enabled='$cc_enabled'"
+
   {
     echo "=== POST-UPGRADE SNAPSHOT (READ-ONLY) ==="
     echo "Host timestamp: $(date -u '+%Y-%m-%dT%H:%M:%SZ') / local: $(date)"
@@ -1025,6 +1230,7 @@ verify_device() {
 
 post_boot_configure() {
   local s="$1"
+  [ "$SKIP_APPS" -eq 0 ] && install_apps "$s" 0
   [ "$SKIP_QUIET_UI" -eq 0 ] && configure_quiet_ui "$s" 0
   [ "$SKIP_BATTERY" -eq 0 ] && configure_battery "$s" 0
   if [ "$SKIP_VERIFY" -eq 0 ]; then
@@ -1037,11 +1243,11 @@ post_boot_configure() {
 # ------------------------------------------------------------
 echo "============================================================"
 if [ "$VERIFY_ONLY" -eq 1 ]; then
-  echo "Pixel 4 (flame) Fleet Provisioner — VERIFY ONLY (Read-Only)"
+  echo "Pixel 4 (flame) Bulk Fixer-Upper — VERIFY ONLY (Read-Only)"
 elif [ "$DRY_RUN" -eq 1 ]; then
-  echo "Pixel 4 (flame) Fleet Provisioner — DRY RUN (Read-Only)"
+  echo "Pixel 4 (flame) Bulk Fixer-Upper — DRY RUN (Read-Only)"
 else
-  echo "Pixel 4 (flame) Fleet Provisioner"
+  echo "Pixel 4 (flame) Bulk Fixer-Upper"
 fi
 echo "============================================================"
 
@@ -1107,11 +1313,12 @@ fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   echo ""
-  echo "[Dry Run] Previewing configuration on online flame devices..."
+  echo "[Dry Run] Previewing apps, quiet-UI, and battery config on online flame devices..."
   while IFS='|' read -r s m o l g a <&3; do
     [ -z "$s" ] && continue
     [ "$m" != "adb:device" ] && continue
     echo ""
+    [ "$SKIP_APPS" -eq 0 ] && install_apps "$s" 1
     [ "$SKIP_QUIET_UI" -eq 0 ] && configure_quiet_ui "$s" 1
     [ "$SKIP_BATTERY" -eq 0 ] && configure_battery "$s" 1
   done 3<<EOF
@@ -1148,7 +1355,7 @@ while IFS='|' read -r s m o l g a <&3; do
   case "$a" in
     CONFIGURE_ONLY)
       echo ""
-      echo "--- [$s] Configure & Verify (already on target 24.0) ---"
+      echo "--- [$s] Install Apps, Configure & Verify (already on target 24.0) ---"
       if post_boot_configure "$s"; then
         record_result "$s" "$a" "OK" "Configured and verified"
       else
