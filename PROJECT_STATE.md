@@ -304,18 +304,24 @@ Read this section first when starting a new chat or moving to another machine.
    ```
 5. **Closed-loop evaluation (strict blind hold-out on `125–235 s`, trained only on `15–125 s`):** Align phones via start/end claps (`session_io.py`), downsample video to `160×90 @ 5 fps` for runtime simulation, optimize `<20 ms` C++ `bloch` + wide-baseline `ILD` camera blending + optional voice templates, build live V4L2-to-UDP tracker, and generate annotated MP4/WAV demos.
 
-### 7.6 Pixel 4 LineageOS Minimal Recorder Handoff (`android_recorder/`)
-* **What is built and verified:** Zero-runtime-dependency Kotlin APK in `android_recorder/` (`minSdk 29`, `targetSdk 34`, zero AndroidX / Compose / Material / WorkManager / Play Services — runs cleanly on de-Googled LineageOS). `5/5` JUnit tests pass including byte-for-byte 24-bit stereo FLAC verification via `/usr/bin/flac -t` and `-d`, plus end-to-end verified `tools/dropbox_server.py`.
+### 7.6 Pixel 4 LineageOS 24.0 Minimal Recorder Handoff (`android_recorder/` & `pixel4_lineageos_24/`)
+* **What is built and verified on `main`:** Zero-runtime-dependency Kotlin APK in `android_recorder/` (zero AndroidX / Compose / Material / WorkManager / GApps — runs cleanly on de-Googled LineageOS 24.0 / Android 15), with zero-gap 30-minute audio/video chunking (`audio_000.wav`/`flac`, `video_000.mp4`), resumable `HEAD`-checked uploads (`UploadProgressStore.kt`), zero-config LAN auto-discovery (`LanDropboxDiscovery.kt`, port `47821`), pure-Kotlin RFC 9639 lossless 24-bit FLAC encoder, true hardware screen-off during capture, and bulk Pixel 4 provisioning in `pixel4_lineageos_24/provision_pixel4s.sh`.
 * **Build, deploy, and receive commands:**
   ```bash
   cd android_recorder
   ./gradlew testDebugUnitTest assembleDebug
-  ./tools/deploy_fleet.sh --dedicated app/build/outputs/apk/debug/app-debug.apk upload_config.json
-  python3 tools/dropbox_server.py --port 8080 --out ./uploads
+  ./tools/deploy_fleet.sh --dedicated app/build/outputs/apk/debug/app-debug.apk
+  python3 tools/dropbox_server.py --out ./uploads   # dashboard at http://localhost:47821/
   ```
 * **4 Fast Bench Checks to Run on 1–2 LineageOS Pixel 4s Before Prepping All 20:**
-  1. **LineageOS Top + Bottom Stereo Mic Routing (5 min):** Scratch gently near the bottom USB-C mic vs. top edge pinhole during a 10 s recording; confirm `audio.wav` captures 2 independent stereo channels (not ROM-folded mono) with zero AGC pumping.
-  2. **LineageOS Screen-Off Front Camera Test (2 min):** Check the front-camera box, tap Start, let the screen turn completely off for 30 s, then wake and check the frame count (`~120` frames expected at `4 fps`). If your LineageOS ROM suspends `Camera2` while locked, add `FLAG_KEEP_SCREEN_ON` in `MainActivity.kt` strictly when `videoEnabled == true`.
-  3. **90-Minute Airplane-Mode Clock Curvature Test (Unattended):** Record 90 min of room audio on 2 phones in Airplane Mode with start, mid-run, and end claps; measure midpoint drift off linear rate.
-  4. **2-Hour Battery, `-2 EV` Spotlight & Wi-Fi Dropbox Test:** Record 2 hours aimed at a bright lamp in a dark room, confirm `<50%` battery drop and non-blown spotlight detail, then turn Airplane Mode off and verify auto-upload to `tools/dropbox_server.py` (or Firebase Storage + Firestore).
+  1. **LineageOS Top + Bottom Stereo Mic Routing (5 min):** Scratch gently near the bottom USB-C mic vs. top edge pinhole during a 10 s recording; confirm `audio_000.wav` captures 2 independent stereo channels (not ROM-folded mono) with zero AGC pumping.
+  2. **LineageOS Screen-Off Front Camera Test (2 min):** Check the front-camera box, tap Start, let the screen turn completely off for 30 s, then wake and check the frame count (`~120` frames expected at `4 fps`). If LineageOS 24.0 suspends `Camera2` while locked, add `FLAG_KEEP_SCREEN_ON` in `MainActivity.kt` strictly when `videoEnabled == true`.
+  3. **90-Minute Airplane-Mode Clock Curvature Test (Unattended):** Record 90 min of room audio on 2 phones in Airplane Mode with start, mid-run, and end claps (spanning multiple 30-min chunks); verify zero-gap chunk stitching AND measure midpoint thermal crystal drift off linear rate in microseconds.
+  4. **2-Hour Battery, `-2 EV` Spotlight & Zero-Config LAN Upload Test:** Record 2 hours aimed at a bright lamp in a dark room, confirm `<50%` battery drop and non-blown spotlight detail, then turn Airplane Mode off and verify both phones auto-discover `tools/dropbox_server.py` on port `47821` and upload cleanly.
+* **Notes for Future Agent (Desktop CLI):**
+  * Hold a firm engineering line — push back honestly against scope creep instead of validating contradictory pivots, and obey Section 7.1 communication rules strictly (no backticks, no unescaped `$`, short plain English, rounded numbers, no unsolicited next-step menus).
+  * Keep `android_recorder/` strictly zero-runtime-dependency (no AndroidX, Compose, Material, WorkManager, or GApps) for de-Googled LineageOS.
+  * Do **not** write the offline desktop fusion script (`swarm_process.py`) speculatively before Checks 1–4 produce real LineageOS Pixel 4 captures on this desktop; build and tune `swarm_process.py` directly against those real files (remembering to stitch sequential `audio_000`/`audio_001` chunks cleanly, use Check 1 to confirm stereo vs. mono fold, and use Check 3 to measure actual 90-minute thermal crystal curvature — phones do NOT lock their 48 kHz audio crystal to GPS).
+
+
 
