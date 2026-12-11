@@ -19,6 +19,20 @@ class LanDropboxDiscoveryTest {
     }
 
     @Test
+    fun parsesUpstreamHopIpv4FromPingOutput() {
+        assertEquals(
+            "10.0.0.1",
+            LanDropboxDiscovery.parseHopIpv4("From 10.0.0.1: icmp_seq=1 Time to live exceeded")
+        )
+        assertEquals(
+            "192.168.1.1",
+            LanDropboxDiscovery.parseHopIpv4("From 192.168.1.1 icmp_seq=1")
+        )
+        assertNull(LanDropboxDiscovery.parseHopIpv4("From 999.0.0.1: icmp_seq=1"))
+        assertNull(LanDropboxDiscovery.parseHopIpv4("64 bytes from 1.1.1.1: icmp_seq=1"))
+    }
+
+    @Test
     fun parsesUdpDiscoveryReplies() {
         assertEquals(
             "http://192.168.1.50:47821",

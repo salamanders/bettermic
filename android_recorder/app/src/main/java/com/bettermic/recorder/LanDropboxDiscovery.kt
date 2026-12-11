@@ -97,10 +97,22 @@ object LanDropboxDiscovery {
         }
 
         if (localIpv4 != null && !cancelled.get()) {
-            val scanUrl = scanSubnet(localIpv4, port, cancelled = cancelled)
+            val scanUrl = scanSubnet(localIpv4, port, cancelled = cancelled, skipSelfHost = true)
             if (scanUrl != null) {
                 saveLastDropboxUrl(context, scanUrl)
                 return scanUrl
+            }
+        }
+
+        if (!cancelled.get()) {
+            val upstreamIpv4 = upstreamPrivateIpv4Bytes(localIpv4)
+            if (upstreamIpv4 != null) {
+                Log.i(TAG, "Checking upstream private LAN subnet for dropbox on port $port")
+                val upstreamUrl = scanSubnet(upstreamIpv4, port, cancelled = cancelled, skipSelfHost = false)
+                if (upstreamUrl != null) {
+                    saveLastDropboxUrl(context, upstreamUrl)
+                    return upstreamUrl
+                }
             }
         }
 
@@ -175,17 +187,27 @@ object LanDropboxDiscovery {
         }.getOrNull()
     }
 
+    fun parseHopIpv4(pingOutput: String): String? {
+        val match = Regex("""^From\s+(\d{1,3}(?:\.\d{1,3}){3})""", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE))
+            .find(pingOutput) ?: return null
+        val ip = match.groupValues[1]
+        val parts = ip.split('.')
+        if (parts.size != 4) return null
+        return if (parts.all { it.toIntOrNull() in 0..255 }) ip else null
+    }
+
     fun scanSubnet(
         localIpv4: ByteArray,
         port: Int = DEFAULT_PORT,
         connectTimeoutMs: Int = 250,
-        cancelled: AtomicBoolean = AtomicBoolean(false)
+        cancelled: AtomicBoolean = AtomicBoolean(false),
+        skipSelfHost: Boolean = true
     ): String? {
         require(localIpv4.size == 4) { "Expected IPv4 address bytes" }
         val a = localIpv4[0].toInt() and 0xFF
         val b = localIpv4[1].toInt() and 0xFF
         val c = localIpv4[2].toInt() and 0xFF
-        val selfHost = localIpv4[3].toInt() and 0xFF
+        val selfHost = if (skipSelfHost) localIpv4[3].toInt() and 0xFF else -1
 
         val hosts = (1..254).filter { it != selfHost }
         val pool = Executors.newFixedThreadPool(32)
@@ -248,6 +270,32 @@ object LanDropboxDiscovery {
                 }
             }
             null
+        }.getOrNull()
+    }
+
+    private fun upstreamPrivateIpv4Bytes(localIpv4: ByteArray?): ByteArray? {
+        return runCatching {
+            val proc = ProcessBuilder("/system/bin/ping", "-t", "2", "-c", "1", "-W", "1", "1.1.1.1")
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            proc.waitFor(2, TimeUnit.SECONDS)
+            proc.destroyForcibly()
+            val ip = parseHopIpv4(out) ?: return@runCatching null
+            val addr = InetAddress.getByName(ip)
+            if (addr !is Inet4Address || addr.isLoopbackAddress || !addr.isSiteLocalAddress) {
+                return@runCatching null
+            }
+            val bytes = addr.address
+            if (localIpv4 != null &&
+                localIpv4.size == 4 &&
+                bytes[0] == localIpv4[0] &&
+                bytes[1] == localIpv4[1] &&
+                bytes[2] == localIpv4[2]
+            ) {
+                return@runCatching null
+            }
+            bytes
         }.getOrNull()
     }
 }

@@ -32,6 +32,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Zero-dependency stock Android Activity UI:
@@ -60,6 +62,8 @@ class MainActivity : Activity() {
     private var previewHandler: Handler? = null
     private var previewCamera: CameraDevice? = null
     private var previewSession: CameraCaptureSession? = null
+    private var previewSurface: Surface? = null
+    private var previewCloseLatch: CountDownLatch? = null
 
     private var pendingStartAfterPermissions = false
 
@@ -318,8 +322,10 @@ class MainActivity : Activity() {
         val chars = cm.getCameraCharacteristics(frontId)
         val aeComp = FrontWideVideoRecorder.computeSpotlightAeComp(chars, FrontWideVideoRecorder.TARGET_EV_OFFSET)
 
-        previewThread = HandlerThread("BetterMicPreview").apply { start() }
-        previewHandler = Handler(previewThread!!.looper)
+        val thread = HandlerThread("BetterMicPreview").apply { start() }
+        val handler = Handler(thread.looper)
+        previewThread = thread
+        previewHandler = handler
 
         runCatching {
             cm.openCamera(frontId, object : CameraDevice.StateCallback() {
@@ -328,10 +334,11 @@ class MainActivity : Activity() {
                     val st = cameraPreview.surfaceTexture ?: return
                     st.setDefaultBufferSize(1280, 720)
                     val surface = Surface(st)
+                    previewSurface = surface
                     val sessionConfig = SessionConfiguration(
                         SessionConfiguration.SESSION_REGULAR,
                         listOf(OutputConfiguration(surface)),
-                        { runnable -> previewHandler?.post(runnable) },
+                        { runnable -> handler.post(runnable) },
                         object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(session: CameraCaptureSession) {
                                 previewSession = session
@@ -341,7 +348,7 @@ class MainActivity : Activity() {
                                     set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, aeComp)
                                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                                 }.build()
-                                runCatching { session.setRepeatingRequest(req, null, previewHandler) }
+                                runCatching { session.setRepeatingRequest(req, null, handler) }
                             }
                             override fun onConfigureFailed(session: CameraCaptureSession) = Unit
                         }
@@ -358,19 +365,36 @@ class MainActivity : Activity() {
                     camera.close()
                     previewCamera = null
                 }
-            }, previewHandler)
+
+                override fun onClosed(camera: CameraDevice) {
+                    previewCloseLatch?.countDown()
+                }
+            }, handler)
         }
     }
 
     private fun stopPreview() {
-        runCatching { previewSession?.close() }
+        val session = previewSession
+        val camera = previewCamera
+        val surface = previewSurface
+        val thread = previewThread
         previewSession = null
-        runCatching { previewCamera?.close() }
         previewCamera = null
-        previewThread?.quitSafely()
-        previewThread?.join(500L)
+        previewSurface = null
         previewThread = null
         previewHandler = null
+
+        runCatching { session?.stopRepeating() }
+        if (camera != null) {
+            val latch = CountDownLatch(1)
+            previewCloseLatch = latch
+            runCatching { camera.close() }
+            runCatching { latch.await(1_500L, TimeUnit.MILLISECONDS) }
+            previewCloseLatch = null
+        }
+        runCatching { surface?.release() }
+        thread?.quitSafely()
+        runCatching { thread?.join(500L) }
     }
 
     private fun refreshHeader() {

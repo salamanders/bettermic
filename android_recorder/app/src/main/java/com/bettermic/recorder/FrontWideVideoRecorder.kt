@@ -60,6 +60,7 @@ class FrontWideVideoRecorder(
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
+    private var closeLatch: CountDownLatch? = null
     private var mediaCodec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var mediaMuxer: MediaMuxer? = null
@@ -78,16 +79,33 @@ class FrontWideVideoRecorder(
     val framesRecorded: Int
         get() = frameCounter.get()
 
-    @SuppressLint("MissingPermission")
     fun start() {
         if (!running.compareAndSet(false, true)) return
         errorMessage = null
 
+        val thread = HandlerThread("BetterMicFrontCam").apply { start() }
+        val handler = Handler(thread.looper)
+        cameraThread = thread
+        cameraHandler = handler
+        handler.post { openWithRetry(attempt = 1) }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openWithRetry(attempt: Int) {
+        val handler = cameraHandler ?: return
+        if (!running.get()) return
+
         val cameraManager = context.getSystemService(CameraManager::class.java)
         val frontId = findFrontCameraId(cameraManager)
         if (frontId == null) {
-            errorMessage = "No front camera available"
-            running.set(false)
+            Log.w(TAG, "Front camera unavailable (attempt $attempt/$MAX_OPEN_ATTEMPTS)")
+            if (attempt < MAX_OPEN_ATTEMPTS && running.get()) {
+                errorMessage = "Waiting for front camera..."
+                handler.postDelayed({ openWithRetry(attempt + 1) }, OPEN_RETRY_DELAY_MS)
+            } else {
+                errorMessage = "No front camera available"
+                running.set(false)
+            }
             return
         }
 
@@ -96,64 +114,80 @@ class FrontWideVideoRecorder(
         chosenWidth = size.width
         chosenHeight = size.height
 
-        val mp4File = File(sessionDir, "video.mp4")
-        val csvFile = File(sessionDir, "video_frames.csv")
-
         try {
-            framesCsvWriter = BufferedWriter(FileWriter(csvFile)).apply {
-                write("frame_idx,sensor_timestamp_ns,exposure_ns,iso\n")
-                flush()
-            }
-
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, chosenWidth, chosenHeight).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE_BPS)
-                setInteger(MediaFormat.KEY_FRAME_RATE, TARGET_FPS.roundToInt())
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-            }
-
-            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val surface = codec.createInputSurface()
-            codec.start()
-
-            mediaCodec = codec
-            inputSurface = surface
-            mediaMuxer = MediaMuxer(mp4File.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-
-            drainThread = Thread({ drainEncoderLoop() }, "BetterMicVideoMux").apply { start() }
-
-            cameraThread = HandlerThread("BetterMicFrontCam").apply { start() }
-            cameraHandler = Handler(cameraThread!!.looper)
-
-            val openLatch = CountDownLatch(1)
+            val surface = ensureEncoderInitialized()
             cameraManager.openCamera(frontId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    if (!running.get()) {
+                        camera.close()
+                        return
+                    }
+                    errorMessage = null
                     cameraDevice = camera
+                    Log.i(TAG, "Opened front camera id=$frontId size=${chosenWidth}x$chosenHeight")
                     startSession(camera, chars, surface)
-                    openLatch.countDown()
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
+                    Log.w(TAG, "Front camera disconnected")
                     camera.close()
                     cameraDevice = null
-                    openLatch.countDown()
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    errorMessage = "Camera2 open error $error"
+                    Log.w(TAG, "Camera2 open error $error (attempt $attempt/$MAX_OPEN_ATTEMPTS)")
                     camera.close()
                     cameraDevice = null
-                    openLatch.countDown()
+                    if (running.get() && attempt < MAX_OPEN_ATTEMPTS) {
+                        handler.postDelayed({ openWithRetry(attempt + 1) }, OPEN_RETRY_DELAY_MS)
+                    } else {
+                        errorMessage = "Camera2 open error $error"
+                    }
                 }
-            }, cameraHandler)
 
-            openLatch.await(4, TimeUnit.SECONDS)
+                override fun onClosed(camera: CameraDevice) {
+                    closeLatch?.countDown()
+                }
+            }, handler)
         } catch (t: Throwable) {
-            Log.e(TAG, "Failed to start FrontWideVideoRecorder", t)
-            errorMessage = t.message ?: t.javaClass.simpleName
-            stop()
+            Log.w(TAG, "Front camera start error (attempt $attempt/$MAX_OPEN_ATTEMPTS): ${t.message}")
+            if (running.get() && attempt < MAX_OPEN_ATTEMPTS) {
+                handler.postDelayed({ openWithRetry(attempt + 1) }, OPEN_RETRY_DELAY_MS)
+            } else {
+                errorMessage = t.message ?: t.javaClass.simpleName
+                stop()
+            }
         }
+    }
+
+    private fun ensureEncoderInitialized(): Surface {
+        inputSurface?.let { if (mediaCodec != null) return it }
+
+        val mp4File = File(sessionDir, "video.mp4")
+        val csvFile = File(sessionDir, "video_frames.csv")
+
+        framesCsvWriter = BufferedWriter(FileWriter(csvFile)).apply {
+            write("frame_idx,sensor_timestamp_ns,exposure_ns,iso\n")
+            flush()
+        }
+
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, chosenWidth, chosenHeight).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE_BPS)
+            setInteger(MediaFormat.KEY_FRAME_RATE, TARGET_FPS.roundToInt())
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        }
+
+        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val surface = codec.createInputSurface()
+        codec.start()
+
+        mediaCodec = codec
+        inputSurface = surface
+        mediaMuxer = MediaMuxer(mp4File.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        drainThread = Thread({ drainEncoderLoop() }, "BetterMicVideoMux").apply { start() }
+        return surface
     }
 
     private fun startSession(camera: CameraDevice, chars: CameraCharacteristics, surface: Surface) {
@@ -168,6 +202,7 @@ class FrontWideVideoRecorder(
                 override fun onConfigured(session: CameraCaptureSession) {
                     if (!running.get()) return
                     captureSession = session
+                    Log.i(TAG, "Camera2 session configured; aeComp=$aeComp, warmup=${AE_WARMUP_MS}ms")
 
                     // Warm up AE briefly with -2 EV compensation, then lock AE/AWB and tick at 4 Hz
                     val warmupReq = buildCaptureRequest(camera, surface, aeComp, lockAe = false)
@@ -176,11 +211,13 @@ class FrontWideVideoRecorder(
                     handler.postDelayed({
                         if (!running.get()) return@postDelayed
                         runCatching { session.stopRepeating() }
+                        Log.i(TAG, "AE warmup done; capturing at $TARGET_FPS fps")
                         scheduleNextFrame(camera, session, surface, aeComp)
                     }, AE_WARMUP_MS)
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
+                    Log.e(TAG, "Camera2 session configure failed")
                     errorMessage = "Camera2 session configure failed"
                 }
             }
@@ -297,10 +334,19 @@ class FrontWideVideoRecorder(
     fun stop(): Result {
         running.set(false)
         cameraHandler?.removeCallbacksAndMessages(null)
-        runCatching { captureSession?.close() }
+        val session = captureSession
         captureSession = null
-        runCatching { cameraDevice?.close() }
+        runCatching { session?.stopRepeating() }
+
+        val camera = cameraDevice
         cameraDevice = null
+        if (camera != null) {
+            val latch = CountDownLatch(1)
+            closeLatch = latch
+            runCatching { camera.close() }
+            runCatching { latch.await(1_500L, TimeUnit.MILLISECONDS) }
+            closeLatch = null
+        }
 
         runCatching { mediaCodec?.signalEndOfInputStream() }
         drainThread?.join(3_000L)
@@ -344,6 +390,8 @@ class FrontWideVideoRecorder(
         private const val FRAME_INTERVAL_MS = 250L
         private const val AE_WARMUP_MS = 1_200L
         private const val VIDEO_BITRATE_BPS = 2_000_000
+        private const val MAX_OPEN_ATTEMPTS = 10
+        private const val OPEN_RETRY_DELAY_MS = 1_000L
         const val TARGET_EV_OFFSET = -2.0f
 
         fun findFrontCameraId(cameraManager: CameraManager): String? {
