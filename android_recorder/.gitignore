@@ -1,0 +1,15 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+.idea/
+*.iml
+captures/
+.cxx/
+.DS_Store
+tools/uploads/
+tools/upload_config.json

@@ -1,0 +1,90 @@
+package com.bettermic.recorder
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
+
+/**
+ * Session metadata builder and SHA-256 helper for offline alignment and verified Wi-Fi uploads.
+ */
+object SessionMeta {
+
+    fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(65_536)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun buildMetaJson(
+        sessionId: String,
+        phoneId: String,
+        deviceModel: String,
+        androidVersion: String,
+        startWallTimeMs: Long,
+        stopWallTimeMs: Long,
+        startBootTimeNs: Long,
+        audioSourceName: String,
+        sampleRate: Int,
+        channels: Int,
+        bitsPerSample: Int,
+        totalAudioFrames: Long,
+        micDescriptions: List<String>,
+        gravityXyz: FloatArray?,
+        videoEnabled: Boolean,
+        videoWidth: Int,
+        videoHeight: Int,
+        videoTargetFps: Double,
+        videoFrameCount: Int,
+        startBatteryPct: Int,
+        endBatteryPct: Int,
+        airplaneModeOn: Boolean
+    ): JSONObject = JSONObject().apply {
+        put("schemaVersion", 1)
+        put("sessionId", sessionId)
+        put("phoneId", phoneId)
+        put("deviceModel", deviceModel)
+        put("androidVersion", androidVersion)
+        put("startWallTimeMs", startWallTimeMs)
+        put("stopWallTimeMs", stopWallTimeMs)
+        put("durationSec", ((stopWallTimeMs - startWallTimeMs).coerceAtLeast(0L)) / 1000.0)
+        put("startBootTimeNs", startBootTimeNs)
+        put("airplaneModeOn", airplaneModeOn)
+        put("startBatteryPct", startBatteryPct)
+        put("endBatteryPct", endBatteryPct)
+
+        put("audio", JSONObject().apply {
+            put("source", audioSourceName)
+            put("sampleRate", sampleRate)
+            put("channels", channels)
+            put("bitsPerSample", bitsPerSample)
+            put("totalFrames", totalAudioFrames)
+            put("microphones", JSONArray(micDescriptions))
+        })
+
+        put("video", JSONObject().apply {
+            put("enabled", videoEnabled)
+            put("lens", if (videoEnabled) "front_wide_fixed_focus" else "none")
+            put("width", videoWidth)
+            put("height", videoHeight)
+            put("targetFps", videoTargetFps)
+            put("framesRecorded", videoFrameCount)
+        })
+
+        if (gravityXyz != null && gravityXyz.size == 3) {
+            put("gravityMps2", JSONArray().apply {
+                put(gravityXyz[0].toDouble())
+                put(gravityXyz[1].toDouble())
+                put(gravityXyz[2].toDouble())
+            })
+        }
+    }
+}

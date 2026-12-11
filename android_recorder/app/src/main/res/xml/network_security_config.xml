@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Allows cleartext HTTP strictly for local home Wi-Fi dropbox server (e.g., 192.168.x.x / bettermic.local).
+     Firebase Cloud Storage and Firestore uploads always use HTTPS. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

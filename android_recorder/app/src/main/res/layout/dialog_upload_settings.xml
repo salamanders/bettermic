@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Phone Label (optional, e.g. wall-left-1)"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etPhoneLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="auto from device ID"
+            android:inputType="textNoSuggestions" />
+
+        <RadioGroup
+            android:id="@+id/rgUploadMode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp">
+
+            <RadioButton
+                android:id="@+id/rbLocalDropbox"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Home Laptop Wi-Fi Dropbox (Fastest, Free)" />
+
+            <RadioButton
+                android:id="@+id/rbFirebase"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Firebase Cloud Storage + Firestore Status" />
+        </RadioGroup>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Local Dropbox URL (e.g. http://192.168.1.50:8080)"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etLocalUrl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="http://bettermic.local:8080"
+            android:inputType="textUri" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Firebase Storage Bucket (e.g. my-proj.firebasestorage.app)"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etFirebaseBucket"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="your-project.appspot.com"
+            android:inputType="textUri" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Firebase Project ID (for Firestore status rows)"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etFirebaseProjectId"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="your-firebase-project-id"
+            android:inputType="textNoSuggestions" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Optional Bearer / Shared Secret Token"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etAuthToken"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="optional upload token"
+            android:inputType="textPassword" />
+    </LinearLayout>
+</ScrollView>
