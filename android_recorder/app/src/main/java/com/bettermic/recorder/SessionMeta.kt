@@ -7,9 +7,28 @@ import java.io.FileInputStream
 import java.security.MessageDigest
 
 /**
+ * Describes a single sequential audio or video chunk file within a session.
+ */
+data class MediaChunkInfo(
+    val fileName: String,
+    val startFrame: Long,
+    val frames: Long
+)
+
+/**
  * Session metadata builder and SHA-256 helper for offline alignment and verified Wi-Fi uploads.
  */
 object SessionMeta {
+
+    private fun chunksToJsonArray(chunks: List<MediaChunkInfo>): JSONArray = JSONArray().apply {
+        for (c in chunks) {
+            put(JSONObject().apply {
+                put("file", c.fileName)
+                put("startFrame", c.startFrame)
+                put("frames", c.frames)
+            })
+        }
+    }
 
     fun sha256Hex(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -46,7 +65,9 @@ object SessionMeta {
         videoFrameCount: Int,
         startBatteryPct: Int,
         endBatteryPct: Int,
-        airplaneModeOn: Boolean
+        airplaneModeOn: Boolean,
+        audioChunks: List<MediaChunkInfo> = emptyList(),
+        videoChunks: List<MediaChunkInfo> = emptyList()
     ): JSONObject = JSONObject().apply {
         put("schemaVersion", 1)
         put("sessionId", sessionId)
@@ -68,6 +89,9 @@ object SessionMeta {
             put("bitsPerSample", bitsPerSample)
             put("totalFrames", totalAudioFrames)
             put("microphones", JSONArray(micDescriptions))
+            if (audioChunks.isNotEmpty()) {
+                put("chunks", chunksToJsonArray(audioChunks))
+            }
         })
 
         put("video", JSONObject().apply {
@@ -77,6 +101,9 @@ object SessionMeta {
             put("height", videoHeight)
             put("targetFps", videoTargetFps)
             put("framesRecorded", videoFrameCount)
+            if (videoChunks.isNotEmpty()) {
+                put("chunks", chunksToJsonArray(videoChunks))
+            }
         })
 
         if (gravityXyz != null && gravityXyz.size == 3) {

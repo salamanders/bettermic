@@ -26,6 +26,28 @@ DEFAULT_PORT = 47821
 UDP_PROBE_MSG = b"BETTERMIC_DISCOVER_V1"
 STATUS_LOCK = threading.Lock()
 PHONE_STATUS = {}
+SHA_CACHE_LOCK = threading.Lock()
+FILE_SHA_CACHE = {}
+
+
+def file_sha256(path: Path) -> str:
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    with SHA_CACHE_LOCK:
+        cached = FILE_SHA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65_536)
+            if not chunk:
+                break
+            h.update(chunk)
+    digest = h.hexdigest()
+    with SHA_CACHE_LOCK:
+        FILE_SHA_CACHE[key] = digest
+    return digest
 
 
 def safe_segment(seg: str) -> str:
@@ -105,6 +127,54 @@ th{{background:#1e2a3a;}}
             self.send_response(404)
             self.end_headers()
 
+        def do_HEAD(self):
+            parts = self.path.strip("/").split("/")
+            if len(parts) != 4 or parts[0] != "upload":
+                self.send_response(400)
+                self.end_headers()
+                return
+
+            try:
+                session_id = safe_segment(parts[1])
+                phone_id = safe_segment(parts[2])
+                filename = safe_segment(parts[3])
+            except ValueError:
+                self.send_response(400)
+                self.end_headers()
+                return
+
+            final_path = out_root / session_id / phone_id / filename
+            if not final_path.is_file():
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            st = final_path.stat()
+            expected_bytes_hdr = self.headers.get("X-Expected-Bytes", "").strip()
+            if expected_bytes_hdr:
+                try:
+                    if int(expected_bytes_hdr) != st.st_size:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                except ValueError:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+
+            expected_sha = self.headers.get("X-SHA256", "").strip().lower()
+            actual_sha = file_sha256(final_path)
+            if expected_sha and actual_sha != expected_sha:
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.send_header("X-File-Bytes", str(st.st_size))
+            self.send_header("X-SHA256", actual_sha)
+            self.end_headers()
+
         def do_PUT(self):
             parts = self.path.strip("/").split("/")
             if len(parts) != 4 or parts[0] != "upload":
@@ -158,6 +228,9 @@ th{{background:#1e2a3a;}}
                 return
 
             tmp_path.replace(final_path)
+            st = final_path.stat()
+            with SHA_CACHE_LOCK:
+                FILE_SHA_CACHE[(str(final_path), st.st_mtime_ns, st.st_size)] = actual_sha
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()

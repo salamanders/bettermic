@@ -15,6 +15,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -23,6 +24,7 @@ import android.view.Surface
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileWriter
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -42,17 +44,20 @@ import kotlin.math.roundToInt
  */
 class FrontWideVideoRecorder(
     private val context: Context,
-    private val sessionDir: File
+    private val sessionDir: File,
+    private val chunkDurationMs: Long = DEFAULT_CHUNK_DURATION_MS
 ) {
     data class Result(
         val width: Int,
         val height: Int,
         val targetFps: Double,
-        val framesRecorded: Int
+        val framesRecorded: Int,
+        val chunks: List<MediaChunkInfo> = emptyList()
     )
 
     private val running = AtomicBoolean(false)
     private val frameCounter = AtomicInteger(0)
+    private val recordedChunks = mutableListOf<MediaChunkInfo>()
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
@@ -63,14 +68,10 @@ class FrontWideVideoRecorder(
     private var closeLatch: CountDownLatch? = null
     private var mediaCodec: MediaCodec? = null
     private var inputSurface: Surface? = null
-    private var mediaMuxer: MediaMuxer? = null
     private var framesCsvWriter: BufferedWriter? = null
 
     private var chosenWidth = 1920
     private var chosenHeight = 1080
-    private var videoTrackIndex = -1
-    private var muxerStarted = false
-    private var firstPtsUs = -1L
 
     @Volatile
     var errorMessage: String? = null
@@ -163,7 +164,6 @@ class FrontWideVideoRecorder(
     private fun ensureEncoderInitialized(): Surface {
         inputSurface?.let { if (mediaCodec != null) return it }
 
-        val mp4File = File(sessionDir, "video.mp4")
         val csvFile = File(sessionDir, "video_frames.csv")
 
         framesCsvWriter = BufferedWriter(FileWriter(csvFile)).apply {
@@ -185,7 +185,6 @@ class FrontWideVideoRecorder(
 
         mediaCodec = codec
         inputSurface = surface
-        mediaMuxer = MediaMuxer(mp4File.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         drainThread = Thread({ drainEncoderLoop() }, "BetterMicVideoMux").apply { start() }
         return surface
     }
@@ -205,8 +204,10 @@ class FrontWideVideoRecorder(
                     Log.i(TAG, "Camera2 session configured; aeComp=$aeComp, warmup=${AE_WARMUP_MS}ms")
 
                     // Warm up AE briefly with -2 EV compensation, then lock AE/AWB and tick at 4 Hz
-                    val warmupReq = buildCaptureRequest(camera, surface, aeComp, lockAe = false)
-                    runCatching { session.setRepeatingRequest(warmupReq, null, handler) }
+                    runCatching {
+                        val warmupReq = buildCaptureRequest(camera, surface, aeComp, lockAe = false)
+                        session.setRepeatingRequest(warmupReq, null, handler)
+                    }
 
                     handler.postDelayed({
                         if (!running.get()) return@postDelayed
@@ -234,8 +235,8 @@ class FrontWideVideoRecorder(
         val handler = cameraHandler ?: return
         if (!running.get()) return
 
-        val req = buildCaptureRequest(camera, surface, aeComp, lockAe = true)
         runCatching {
+            val req = buildCaptureRequest(camera, surface, aeComp, lockAe = true)
             session.capture(
                 req,
                 object : CameraCaptureSession.CaptureCallback() {
@@ -283,10 +284,50 @@ class FrontWideVideoRecorder(
         }.build()
     }
 
+    private fun videoChunkName(index: Int): String =
+        "video_%03d.mp4".format(Locale.US, index)
+
     private fun drainEncoderLoop() {
         val codec = mediaCodec ?: return
-        val muxer = mediaMuxer ?: return
         val bufInfo = MediaCodec.BufferInfo()
+        val chunkDurationUs = chunkDurationMs.coerceAtLeast(1_000L) * 1_000L
+
+        var savedFormat: MediaFormat? = null
+        var muxer: MediaMuxer? = null
+        var videoTrackIndex = -1
+        var muxerStarted = false
+        var chunkIndex = 0
+        var currentFileName = videoChunkName(0)
+        var chunkStartPtsUs = -1L
+        var chunkStartFrame = 0L
+        var chunkFramesWritten = 0L
+        var syncFrameRequested = false
+
+        fun openMuxer(index: Int, format: MediaFormat) {
+            val name = videoChunkName(index)
+            val file = File(sessionDir, name)
+            val m = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            videoTrackIndex = m.addTrack(format)
+            m.start()
+            muxer = m
+            muxerStarted = true
+            currentFileName = name
+        }
+
+        fun closeMuxer() {
+            val m = muxer ?: return
+            muxer = null
+            if (muxerStarted && chunkFramesWritten > 0L) {
+                runCatching { m.stop() }
+                synchronized(recordedChunks) {
+                    recordedChunks.add(MediaChunkInfo(currentFileName, chunkStartFrame, chunkFramesWritten))
+                }
+            } else {
+                File(sessionDir, currentFileName).delete()
+            }
+            muxerStarted = false
+            runCatching { m.release() }
+        }
 
         try {
             while (true) {
@@ -296,10 +337,10 @@ class FrontWideVideoRecorder(
                         if (!running.get()) break
                     }
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        if (!muxerStarted) {
-                            videoTrackIndex = muxer.addTrack(codec.outputFormat)
-                            muxer.start()
-                            muxerStarted = true
+                        if (savedFormat == null) {
+                            val fmt = codec.outputFormat
+                            savedFormat = fmt
+                            openMuxer(chunkIndex, fmt)
                         }
                     }
                     outIndex >= 0 -> {
@@ -308,18 +349,46 @@ class FrontWideVideoRecorder(
                             (bufInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
                             muxerStarted
                         ) {
+                            val isKeyFrame = (bufInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                            if (chunkStartPtsUs >= 0L &&
+                                bufInfo.presentationTimeUs - chunkStartPtsUs >= chunkDurationUs
+                            ) {
+                                val fmt = savedFormat
+                                if (isKeyFrame && fmt != null) {
+                                    closeMuxer()
+                                    chunkStartFrame += chunkFramesWritten
+                                    chunkFramesWritten = 0L
+                                    chunkIndex++
+                                    openMuxer(chunkIndex, fmt)
+                                    chunkStartPtsUs = bufInfo.presentationTimeUs
+                                    syncFrameRequested = false
+                                    Log.i(TAG, "Rotated video chunk -> $currentFileName")
+                                } else if (!syncFrameRequested) {
+                                    val params = Bundle().apply {
+                                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                                    }
+                                    runCatching { codec.setParameters(params) }
+                                    syncFrameRequested = true
+                                }
+                            }
+                            if (chunkStartPtsUs < 0L) {
+                                chunkStartPtsUs = bufInfo.presentationTimeUs
+                            }
                             encoded.position(bufInfo.offset)
                             encoded.limit(bufInfo.offset + bufInfo.size)
-                            if (firstPtsUs < 0L) firstPtsUs = bufInfo.presentationTimeUs
                             val normalizedInfo = MediaCodec.BufferInfo().apply {
                                 set(
                                     bufInfo.offset,
                                     bufInfo.size,
-                                    (bufInfo.presentationTimeUs - firstPtsUs).coerceAtLeast(0L),
+                                    (bufInfo.presentationTimeUs - chunkStartPtsUs).coerceAtLeast(0L),
                                     bufInfo.flags
                                 )
                             }
-                            muxer.writeSampleData(videoTrackIndex, encoded, normalizedInfo)
+                            val targetMuxer = muxer
+                            if (targetMuxer != null) {
+                                targetMuxer.writeSampleData(videoTrackIndex, encoded, normalizedInfo)
+                                chunkFramesWritten++
+                            }
                         }
                         codec.releaseOutputBuffer(outIndex, false)
                         if ((bufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
@@ -328,6 +397,8 @@ class FrontWideVideoRecorder(
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Encoder drain error", t)
+        } finally {
+            closeMuxer()
         }
     }
 
@@ -349,7 +420,7 @@ class FrontWideVideoRecorder(
         }
 
         runCatching { mediaCodec?.signalEndOfInputStream() }
-        drainThread?.join(3_000L)
+        drainThread?.join(5_000L)
         drainThread = null
 
         runCatching { mediaCodec?.stop() }
@@ -357,13 +428,6 @@ class FrontWideVideoRecorder(
         mediaCodec = null
         runCatching { inputSurface?.release() }
         inputSurface = null
-
-        if (muxerStarted) {
-            runCatching { mediaMuxer?.stop() }
-        }
-        runCatching { mediaMuxer?.release() }
-        mediaMuxer = null
-        muxerStarted = false
 
         runCatching {
             framesCsvWriter?.flush()
@@ -376,17 +440,20 @@ class FrontWideVideoRecorder(
         cameraThread = null
         cameraHandler = null
 
+        val chunks = synchronized(recordedChunks) { recordedChunks.toList() }
         return Result(
             width = chosenWidth,
             height = chosenHeight,
             targetFps = TARGET_FPS,
-            framesRecorded = frameCounter.get()
+            framesRecorded = frameCounter.get(),
+            chunks = chunks
         )
     }
 
     companion object {
         private const val TAG = "FrontWideVideoRec"
         const val TARGET_FPS = 4.0
+        const val DEFAULT_CHUNK_DURATION_MS = 30L * 60L * 1_000L
         private const val FRAME_INTERVAL_MS = 250L
         private const val AE_WARMUP_MS = 1_200L
         private const val VIDEO_BITRATE_BPS = 2_000_000

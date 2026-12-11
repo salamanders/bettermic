@@ -123,6 +123,9 @@ object FlacEncoder {
                 var frameIndex = 0L
 
                 while (framesRemaining > 0L) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedException("FLAC encoding interrupted")
+                    }
                     val n = minOf(BLOCK_SIZE.toLong(), framesRemaining).toInt()
                     val bytesToRead = n * frameStride
                     var readTotal = 0

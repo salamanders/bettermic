@@ -63,6 +63,7 @@ class UploadJobService : JobService() {
             if (cancelled.get()) return true
             try {
                 uploadSession(sessionDir, dropboxUrl, phoneId)
+                File(sessionDir, RECORDING_MARKER).delete()
                 File(sessionDir, UPLOADED_MARKER).writeText("${System.currentTimeMillis()}\n")
                 Log.i(TAG, "Uploaded session ${sessionDir.name} successfully")
             } catch (t: Throwable) {
@@ -75,46 +76,73 @@ class UploadJobService : JobService() {
 
     private fun uploadSession(sessionDir: File, dropboxUrl: String, phoneId: String) {
         val sessionId = sessionDir.name
-        val wavFile = File(sessionDir, "audio.wav")
-        val flacFile = File(sessionDir, "audio.flac")
-
-        val audioFileToUpload = if (wavFile.exists() && wavFile.length() > WavWriter.HEADER_SIZE) {
-            if (!flacFile.exists() || flacFile.length() == 0L) {
-                runCatching {
-                    FlacEncoder.encodeWavToFlac(wavFile, flacFile)
-                    flacFile
-                }.getOrElse { err ->
-                    Log.w(TAG, "FLAC encode failed, falling back to WAV: ${err.message}")
-                    flacFile.delete()
-                    wavFile
-                }
-            } else {
-                flacFile
-            }
-        } else if (flacFile.exists()) {
-            flacFile
-        } else {
-            null
+        val preparedAudio = mutableListOf<File>()
+        for (wavFile in UploadProgressStore.listAudioWavFiles(sessionDir)) {
+            if (cancelled.get()) throw InterruptedException("Upload job stopped")
+            preparedAudio.add(prepareAudioFile(sessionDir, wavFile))
         }
+        preparedAudio.addAll(UploadProgressStore.listStandaloneFlacFiles(sessionDir))
 
-        val files = buildList {
-            if (audioFileToUpload != null && audioFileToUpload.exists()) add(audioFileToUpload)
-            listOf("video.mp4", "timestamps.csv", "video_frames.csv", "meta.json").forEach { name ->
-                val f = File(sessionDir, name)
-                if (f.exists() && f.length() > 0L) add(f)
-            }
-        }
+        val files = UploadProgressStore.collectSessionFiles(sessionDir, preparedAudio)
         require(files.isNotEmpty()) { "Session directory ${sessionDir.name} has no files to upload" }
 
+        val progress = UploadProgressStore.load(sessionDir)
         val uploadedMeta = mutableListOf<Triple<String, Long, String>>()
         for (file in files) {
             if (cancelled.get()) throw InterruptedException("Upload job stopped")
-            val sha = SessionMeta.sha256Hex(file)
-            uploadToLocalDropbox(dropboxUrl, phoneId, sessionId, file, sha)
+            val prev = progress[file.name]
+            val matchesLedger = prev != null &&
+                prev.bytes == file.length() &&
+                prev.lastModifiedMs == file.lastModified()
+            val sha = if (matchesLedger) prev.sha256 else SessionMeta.sha256Hex(file)
+            val remote = UploadProgressStore.checkRemoteFile(
+                dropboxUrl = dropboxUrl,
+                phoneId = phoneId,
+                sessionId = sessionId,
+                fileName = file.name,
+                expectedBytes = file.length(),
+                expectedSha256 = sha
+            )
+            val alreadyUploaded = remote == RemoteCheckResult.EXISTS ||
+                (remote == RemoteCheckResult.UNSUPPORTED && matchesLedger)
+
+            if (alreadyUploaded) {
+                Log.i(TAG, "Skipping already uploaded ${file.name}")
+                if (!matchesLedger) {
+                    progress[file.name] = UploadedFileRecord(file.length(), file.lastModified(), sha)
+                    UploadProgressStore.save(sessionDir, progress)
+                }
+            } else {
+                uploadToLocalDropbox(dropboxUrl, phoneId, sessionId, file, sha)
+                progress[file.name] = UploadedFileRecord(file.length(), file.lastModified(), sha)
+                UploadProgressStore.save(sessionDir, progress)
+            }
             uploadedMeta.add(Triple(file.name, file.length(), sha))
         }
 
         postLocalStatus(dropboxUrl, phoneId, sessionId, uploadedMeta)
+    }
+
+    private fun prepareAudioFile(sessionDir: File, wavFile: File): File {
+        val flacFile = File(sessionDir, wavFile.name.removeSuffix(".wav") + ".flac")
+        if (flacFile.exists() && flacFile.length() > 0L) {
+            return flacFile
+        }
+        val tmpFlac = File(sessionDir, ".${flacFile.name}.tmp")
+        return try {
+            FlacEncoder.encodeWavToFlac(wavFile, tmpFlac)
+            if (flacFile.exists()) flacFile.delete()
+            check(tmpFlac.renameTo(flacFile)) { "Failed to rename ${tmpFlac.name}" }
+            flacFile
+        } catch (ie: InterruptedException) {
+            tmpFlac.delete()
+            throw ie
+        } catch (err: Throwable) {
+            Log.w(TAG, "FLAC encode failed for ${wavFile.name}, falling back to WAV: ${err.message}")
+            tmpFlac.delete()
+            flacFile.delete()
+            wavFile
+        }
     }
 
     private fun uploadToLocalDropbox(
@@ -153,7 +181,7 @@ class UploadJobService : JobService() {
             put("deviceModel", Build.MODEL)
             put("batteryPct", readBatteryPct())
             put("uploadedAtMs", System.currentTimeMillis())
-            put("hasVideo", files.any { it.first == "video.mp4" })
+            put("hasVideo", files.any { UploadProgressStore.isVideoName(it.first) })
             put("files", JSONArray().apply {
                 for ((name, bytes, sha) in files) {
                     put(JSONObject().apply {
@@ -225,13 +253,16 @@ class UploadJobService : JobService() {
         fun sessionsDir(context: Context): File =
             File(context.getExternalFilesDir(null), "sessions").apply { mkdirs() }
 
-        fun listPendingSessionDirs(root: File): List<File> {
+        fun listPendingSessionDirs(
+            root: File,
+            activeSessionId: String? = RecorderForegroundService.activeSessionId()
+        ): List<File> {
             return root.listFiles()
                 ?.filter { dir ->
                     dir.isDirectory &&
                         !File(dir, UPLOADED_MARKER).exists() &&
-                        !File(dir, RECORDING_MARKER).exists() &&
-                        (File(dir, "audio.wav").exists() || File(dir, "audio.flac").exists())
+                        dir.name != activeSessionId &&
+                        UploadProgressStore.hasAnyAudioFile(dir)
                 }
                 ?.sortedBy { it.name }
                 ?: emptyList()

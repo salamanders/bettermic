@@ -65,7 +65,11 @@ class MainActivity : Activity() {
     private var previewSurface: Surface? = null
     private var previewCloseLatch: CountDownLatch? = null
 
+    @Volatile
+    private var previewActive = false
+
     private var pendingStartAfterPermissions = false
+    private var chunkDurationMs = RecorderForegroundService.DEFAULT_CHUNK_DURATION_MS
 
     private val hideBlackoutControlsRunnable = Runnable {
         blackoutControls.visibility = View.GONE
@@ -97,8 +101,15 @@ class MainActivity : Activity() {
         blackoutStatusText = findViewById(R.id.blackoutStatusText)
         btnHoldToStop = findViewById(R.id.btnHoldToStop)
 
+        chunkDurationMs = readChunkDurationOverride(intent)
         setupControls()
         refreshHeader()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        chunkDurationMs = readChunkDurationOverride(intent)
     }
 
     override fun onStart() {
@@ -260,6 +271,7 @@ class MainActivity : Activity() {
         val intent = Intent(this, RecorderForegroundService::class.java).apply {
             action = RecorderForegroundService.ACTION_START
             putExtra(RecorderForegroundService.EXTRA_RECORD_VIDEO, wantVideo)
+            putExtra(RecorderForegroundService.EXTRA_CHUNK_DURATION_MS, chunkDurationMs)
         }
         startForegroundService(intent)
     }
@@ -314,7 +326,7 @@ class MainActivity : Activity() {
 
     @SuppressLint("MissingPermission")
     private fun startPreviewIfReady() {
-        if (previewCamera != null || !cameraPreview.isAvailable) return
+        if (previewActive || previewCamera != null || !cameraPreview.isAvailable) return
         if (!hasPermission(Manifest.permission.CAMERA)) return
 
         val cm = getSystemService(CameraManager::class.java)
@@ -322,6 +334,7 @@ class MainActivity : Activity() {
         val chars = cm.getCameraCharacteristics(frontId)
         val aeComp = FrontWideVideoRecorder.computeSpotlightAeComp(chars, FrontWideVideoRecorder.TARGET_EV_OFFSET)
 
+        previewActive = true
         val thread = HandlerThread("BetterMicPreview").apply { start() }
         val handler = Handler(thread.looper)
         previewThread = thread
@@ -330,6 +343,11 @@ class MainActivity : Activity() {
         runCatching {
             cm.openCamera(frontId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    if (!previewActive) {
+                        runCatching { camera.close() }
+                        previewCloseLatch?.countDown()
+                        return
+                    }
                     previewCamera = camera
                     val st = cameraPreview.surfaceTexture ?: return
                     st.setDefaultBufferSize(1280, 720)
@@ -341,19 +359,22 @@ class MainActivity : Activity() {
                         { runnable -> handler.post(runnable) },
                         object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(session: CameraCaptureSession) {
+                                if (!previewActive || previewCamera !== camera) return
                                 previewSession = session
-                                val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                    addTarget(surface)
-                                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, aeComp)
-                                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                                }.build()
-                                runCatching { session.setRepeatingRequest(req, null, handler) }
+                                runCatching {
+                                    val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                        addTarget(surface)
+                                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, aeComp)
+                                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                                    }.build()
+                                    session.setRepeatingRequest(req, null, handler)
+                                }
                             }
                             override fun onConfigureFailed(session: CameraCaptureSession) = Unit
                         }
                     )
-                    camera.createCaptureSession(sessionConfig)
+                    runCatching { camera.createCaptureSession(sessionConfig) }
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
@@ -374,6 +395,7 @@ class MainActivity : Activity() {
     }
 
     private fun stopPreview() {
+        previewActive = false
         val session = previewSession
         val camera = previewCamera
         val surface = previewSurface
@@ -417,6 +439,11 @@ class MainActivity : Activity() {
         val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
         return if (level >= 0 && scale > 0) (level * 100) / scale else -1
+    }
+
+    private fun readChunkDurationOverride(intent: Intent?): Long {
+        val raw = intent?.getLongExtra(RecorderForegroundService.EXTRA_CHUNK_DURATION_MS, 0L) ?: 0L
+        return if (raw > 0L) raw else RecorderForegroundService.DEFAULT_CHUNK_DURATION_MS
     }
 
     private fun hasPermission(permission: String): Boolean =

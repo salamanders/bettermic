@@ -67,4 +67,60 @@ class WavWriterTest {
         assertEquals(Short.MAX_VALUE, bb.short)
         assertEquals(Short.MIN_VALUE, bb.short)
     }
+
+    @Test
+    fun chunkedWavWriterRotatesWithZeroSampleGapAndValidFlac() {
+        val dir = tempFolder.newFolder("chunked")
+        val totalFrames = 275
+        val channels = 2
+        val input = FloatArray(totalFrames * channels) { idx ->
+            val frame = idx / channels
+            val ch = idx % channels
+            val sign = if (ch == 0) 1.0f else -1.0f
+            sign * ((frame + 1) / 300.0f).coerceIn(-0.95f, 0.95f)
+        }
+
+        val chunked = ChunkedWavWriter(
+            sessionDir = dir,
+            sampleRate = 48_000,
+            channels = channels,
+            bitsPerSample = 24,
+            maxFramesPerChunk = 100L
+        )
+        // Write irregular slice sizes including writes that span chunk boundaries (70 + 70 + 70 + 65 = 275)
+        val sliceFrames = intArrayOf(70, 70, 70, 65)
+        var framePos = 0
+        for (frames in sliceFrames) {
+            val slice = input.copyOfRange(framePos * channels, (framePos + frames) * channels)
+            chunked.writeFloats(slice)
+            framePos += frames
+        }
+        chunked.flushHeaderAndSync()
+        val chunks = chunked.chunks()
+        chunked.close()
+
+        assertEquals(275L, chunked.totalFramesWritten)
+        assertEquals(listOf("audio_000.wav", "audio_001.wav", "audio_002.wav"), chunks.map { it.fileName })
+        assertEquals(listOf(0L, 100L, 200L), chunks.map { it.startFrame })
+        assertEquals(listOf(100L, 100L, 75L), chunks.map { it.frames })
+
+        // Compare concatenated chunk PCM bytes against a continuous single-file WavWriter
+        val singleWav = File(dir, "single.wav")
+        WavWriter(singleWav, sampleRate = 48_000, channels = channels, bitsPerSample = 24).use { single ->
+            single.writeFloats(input)
+        }
+        val expectedPcm = singleWav.readBytes().copyOfRange(WavWriter.HEADER_SIZE, singleWav.length().toInt())
+        val actualPcm = chunks.flatMap { info ->
+            val wav = File(dir, info.fileName)
+            val parsed = FlacEncoder.readWavInfo(wav)
+            assertEquals(info.frames * channels * 3L, parsed.dataBytes)
+            val flac = File(dir, info.fileName.removeSuffix(".wav") + ".flac")
+            FlacEncoder.encodeWavToFlac(wav, flac)
+            assertTrue(flac.length() > 42L)
+            wav.readBytes().copyOfRange(WavWriter.HEADER_SIZE, wav.length().toInt()).toList()
+        }.toByteArray()
+
+        assertEquals(expectedPcm.size, actualPcm.size)
+        assertTrue(expectedPcm.contentEquals(actualPcm))
+    }
 }

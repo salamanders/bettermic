@@ -43,11 +43,22 @@ class SessionMetaTest {
             videoFrameCount = 240,
             startBatteryPct = 95,
             endBatteryPct = 92,
-            airplaneModeOn = true
+            airplaneModeOn = true,
+            audioChunks = listOf(
+                MediaChunkInfo("audio_000.wav", startFrame = 0L, frames = 1_440_000L),
+                MediaChunkInfo("audio_001.wav", startFrame = 1_440_000L, frames = 1_440_000L)
+            ),
+            videoChunks = listOf(
+                MediaChunkInfo("video_000.mp4", startFrame = 0L, frames = 120L),
+                MediaChunkInfo("video_001.mp4", startFrame = 120L, frames = 120L)
+            )
         )
         assertEquals("Pixel 4", meta.getString("deviceModel"))
         assertEquals(60.0, meta.getDouble("durationSec"), 1e-6)
         assertTrue(meta.getJSONObject("video").getBoolean("enabled"))
         assertEquals(24, meta.getJSONObject("audio").getInt("bitsPerSample"))
+        assertEquals(2, meta.getJSONObject("audio").getJSONArray("chunks").length())
+        assertEquals("audio_001.wav", meta.getJSONObject("audio").getJSONArray("chunks").getJSONObject(1).getString("file"))
+        assertEquals(120L, meta.getJSONObject("video").getJSONArray("chunks").getJSONObject(1).getLong("startFrame"))
     }
 }

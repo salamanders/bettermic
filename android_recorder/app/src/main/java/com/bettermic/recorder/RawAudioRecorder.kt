@@ -36,7 +36,8 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class RawAudioRecorder(
     private val context: Context,
-    private val sessionDir: File
+    private val sessionDir: File,
+    private val chunkDurationMs: Long = DEFAULT_CHUNK_DURATION_MS
 ) {
     class Result(
         val audioSourceName: String,
@@ -45,7 +46,8 @@ class RawAudioRecorder(
         val bitsPerSample: Int,
         val totalFrames: Long,
         val micDescriptions: List<String>,
-        val gravityXyz: FloatArray?
+        val gravityXyz: FloatArray?,
+        val chunks: List<MediaChunkInfo> = emptyList()
     )
 
     private val running = AtomicBoolean(false)
@@ -79,7 +81,6 @@ class RawAudioRecorder(
 
     private fun recordLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-        val wavFile = File(sessionDir, "audio.wav")
         val tsFile = File(sessionDir, "timestamps.csv")
 
         val gravitySampler = GravitySampler(context).apply { start() }
@@ -97,15 +98,18 @@ class RawAudioRecorder(
         val (audioRecord, sourceName, channels, useFloat) = setup
         val bitsPerSample = if (useFloat) 24 else 16
         val readChunkSamples = (SAMPLE_RATE / 4) * channels // 250 ms chunks -> 4 CPU wakes/sec
+        val maxFramesPerChunk = (SAMPLE_RATE.toLong() * chunkDurationMs / 1_000L)
+            .coerceAtLeast(SAMPLE_RATE.toLong() / 4L)
 
-        var writer: WavWriter? = null
+        var writer: ChunkedWavWriter? = null
         var tsWriter: BufferedWriter? = null
         try {
-            writer = WavWriter(
-                file = wavFile,
+            writer = ChunkedWavWriter(
+                sessionDir = sessionDir,
                 sampleRate = SAMPLE_RATE,
                 channels = channels,
-                bitsPerSample = bitsPerSample
+                bitsPerSample = bitsPerSample,
+                maxFramesPerChunk = maxFramesPerChunk
             )
             tsWriter = BufferedWriter(FileWriter(tsFile))
             tsWriter.write("frame_position,boottime_ns,wall_time_ms,battery_pct,battery_temp_c\n")
@@ -159,6 +163,7 @@ class RawAudioRecorder(
 
             runCatching { audioRecord.stop() }
             val totalFrames = writer.totalFramesWritten
+            val chunks = writer.chunks()
             writer.close()
             writer = null
             tsWriter.flush()
@@ -173,7 +178,8 @@ class RawAudioRecorder(
                 bitsPerSample = bitsPerSample,
                 totalFrames = totalFrames,
                 micDescriptions = micDescriptions,
-                gravityXyz = gravity
+                gravityXyz = gravity,
+                chunks = chunks
             )
         } catch (t: Throwable) {
             Log.e(TAG, "Audio recording error", t)
@@ -305,6 +311,7 @@ class RawAudioRecorder(
     companion object {
         private const val TAG = "RawAudioRecorder"
         const val SAMPLE_RATE = 48_000
+        const val DEFAULT_CHUNK_DURATION_MS = 30L * 60L * 1_000L
         private const val HEADER_SYNC_INTERVAL_MS = 10_000L
         private const val TIMESTAMP_LOG_INTERVAL_MS = 5_000L
     }

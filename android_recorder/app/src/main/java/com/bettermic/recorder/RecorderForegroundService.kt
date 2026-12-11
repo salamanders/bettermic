@@ -73,7 +73,9 @@ class RecorderForegroundService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 val enableVideo = intent.getBooleanExtra(EXTRA_RECORD_VIDEO, false)
-                startRecordingSession(enableVideo)
+                val chunkMs = intent.getLongExtra(EXTRA_CHUNK_DURATION_MS, DEFAULT_CHUNK_DURATION_MS)
+                    .let { if (it > 0L) it else DEFAULT_CHUNK_DURATION_MS }
+                startRecordingSession(enableVideo, chunkMs)
             }
             ACTION_STOP -> {
                 stopRecordingSession()
@@ -83,7 +85,7 @@ class RecorderForegroundService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startRecordingSession(enableVideo: Boolean) {
+    private fun startRecordingSession(enableVideo: Boolean, chunkDurationMs: Long) {
         if (currentState.isRecording) return
         ensureNotificationChannel()
 
@@ -113,9 +115,9 @@ class RecorderForegroundService : Service() {
         startBootTimeNs = SystemClock.elapsedRealtimeNanos()
         startBatteryPct = readBatteryPct()
 
-        audioRecorder = RawAudioRecorder(this, sessionDir).apply { start() }
+        audioRecorder = RawAudioRecorder(this, sessionDir, chunkDurationMs).apply { start() }
         if (enableVideo) {
-            videoRecorder = FrontWideVideoRecorder(this, sessionDir).apply { start() }
+            videoRecorder = FrontWideVideoRecorder(this, sessionDir, chunkDurationMs).apply { start() }
         }
 
         publishState(
@@ -170,7 +172,9 @@ class RecorderForegroundService : Service() {
                 videoFrameCount = videoRes?.framesRecorded ?: 0,
                 startBatteryPct = startBatteryPct,
                 endBatteryPct = endBatteryPct,
-                airplaneModeOn = isAirplaneModeOn()
+                airplaneModeOn = isAirplaneModeOn(),
+                audioChunks = audioRes?.chunks ?: emptyList(),
+                videoChunks = videoRes?.chunks ?: emptyList()
             )
             runCatching { File(sessionDir, "meta.json").writeText(meta.toString(2)) }
             File(sessionDir, UploadJobService.RECORDING_MARKER).delete()
@@ -242,12 +246,17 @@ class RecorderForegroundService : Service() {
         const val ACTION_START = "com.bettermic.recorder.ACTION_START"
         const val ACTION_STOP = "com.bettermic.recorder.ACTION_STOP"
         const val EXTRA_RECORD_VIDEO = "record_video"
+        const val EXTRA_CHUNK_DURATION_MS = "chunk_duration_ms"
+        const val DEFAULT_CHUNK_DURATION_MS = 30L * 60L * 1_000L
         private const val CHANNEL_ID = "bettermic_recording"
         private const val NOTIF_ID = 4041
 
         @Volatile
         var currentState: RecordingState = RecordingState()
             private set
+
+        fun activeSessionId(): String? =
+            currentState.takeIf { it.isRecording }?.sessionId?.takeIf { it.isNotBlank() }
 
         private val listeners = CopyOnWriteArraySet<(RecordingState) -> Unit>()
 
