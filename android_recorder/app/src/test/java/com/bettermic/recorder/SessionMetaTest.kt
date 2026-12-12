@@ -51,7 +51,12 @@ class SessionMetaTest {
             videoChunks = listOf(
                 MediaChunkInfo("video_000.mp4", startFrame = 0L, frames = 120L),
                 MediaChunkInfo("video_001.mp4", startFrame = 120L, frames = 120L)
-            )
+            ),
+            magneticFieldUt = floatArrayOf(12.5f, -38.0f, -15.0f),
+            screenHeadingDeg = 142.5,
+            startLux = 18.0f,
+            bumpCount = 2,
+            maxTiltDeltaDeg = 6.4
         )
         assertEquals("Pixel 4", meta.getString("deviceModel"))
         assertEquals(60.0, meta.getDouble("durationSec"), 1e-6)
@@ -60,5 +65,11 @@ class SessionMetaTest {
         assertEquals(2, meta.getJSONObject("audio").getJSONArray("chunks").length())
         assertEquals("audio_001.wav", meta.getJSONObject("audio").getJSONArray("chunks").getJSONObject(1).getString("file"))
         assertEquals(120L, meta.getJSONObject("video").getJSONArray("chunks").getJSONObject(1).getLong("startFrame"))
+        assertEquals(3, meta.getJSONArray("magneticFieldUt").length())
+        val sensors = meta.getJSONObject("sensors")
+        assertEquals(2, sensors.getInt("bumpCount"))
+        assertEquals(6.4, sensors.getDouble("maxTiltDeltaDeg"), 1e-4)
+        assertEquals(18.0, sensors.getDouble("startLux"), 1e-4)
+        assertEquals(142.5, sensors.getDouble("screenHeadingDeg"), 1e-4)
     }
 }

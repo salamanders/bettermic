@@ -41,6 +41,7 @@ class RecorderForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var audioRecorder: RawAudioRecorder? = null
     private var videoRecorder: FrontWideVideoRecorder? = null
+    private var sensorLogger: SessionSensorLogger? = null
     private var activeSessionDir: File? = null
 
     private var startWallTimeMs = 0L
@@ -115,6 +116,7 @@ class RecorderForegroundService : Service() {
         startBootTimeNs = SystemClock.elapsedRealtimeNanos()
         startBatteryPct = readBatteryPct()
 
+        sensorLogger = SessionSensorLogger(this, sessionDir).apply { start() }
         audioRecorder = RawAudioRecorder(this, sessionDir, chunkDurationMs).apply { start() }
         if (enableVideo) {
             videoRecorder = FrontWideVideoRecorder(this, sessionDir, chunkDurationMs).apply { start() }
@@ -147,6 +149,8 @@ class RecorderForegroundService : Service() {
         audioRecorder = null
         val videoRes = videoRecorder?.stop()
         videoRecorder = null
+        val sensorRes = sensorLogger?.stop()
+        sensorLogger = null
 
         if (sessionDir != null) {
             val phoneId = LanDropboxDiscovery.phoneId(this)
@@ -164,7 +168,7 @@ class RecorderForegroundService : Service() {
                 bitsPerSample = audioRes?.bitsPerSample ?: 24,
                 totalAudioFrames = audioRes?.totalFrames ?: 0L,
                 micDescriptions = audioRes?.micDescriptions ?: emptyList(),
-                gravityXyz = audioRes?.gravityXyz,
+                gravityXyz = sensorRes?.gravityMps2,
                 videoEnabled = videoEnabled,
                 videoWidth = videoRes?.width ?: 0,
                 videoHeight = videoRes?.height ?: 0,
@@ -174,7 +178,13 @@ class RecorderForegroundService : Service() {
                 endBatteryPct = endBatteryPct,
                 airplaneModeOn = isAirplaneModeOn(),
                 audioChunks = audioRes?.chunks ?: emptyList(),
-                videoChunks = videoRes?.chunks ?: emptyList()
+                videoChunks = videoRes?.chunks ?: emptyList(),
+                magneticFieldUt = sensorRes?.magneticFieldUt,
+                topHeadingDeg = sensorRes?.topHeadingDeg,
+                screenHeadingDeg = sensorRes?.screenHeadingDeg,
+                startLux = sensorRes?.startLux,
+                bumpCount = sensorRes?.bumpCount ?: 0,
+                maxTiltDeltaDeg = sensorRes?.maxTiltDeltaDeg ?: 0.0
             )
             runCatching { File(sessionDir, "meta.json").writeText(meta.toString(2)) }
             File(sessionDir, UploadJobService.RECORDING_MARKER).delete()

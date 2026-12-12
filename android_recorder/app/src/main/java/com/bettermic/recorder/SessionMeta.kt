@@ -67,7 +67,13 @@ object SessionMeta {
         endBatteryPct: Int,
         airplaneModeOn: Boolean,
         audioChunks: List<MediaChunkInfo> = emptyList(),
-        videoChunks: List<MediaChunkInfo> = emptyList()
+        videoChunks: List<MediaChunkInfo> = emptyList(),
+        magneticFieldUt: FloatArray? = null,
+        topHeadingDeg: Double? = null,
+        screenHeadingDeg: Double? = null,
+        startLux: Float? = null,
+        bumpCount: Int = 0,
+        maxTiltDeltaDeg: Double = 0.0
     ): JSONObject = JSONObject().apply {
         put("schemaVersion", 1)
         put("sessionId", sessionId)
@@ -113,5 +119,21 @@ object SessionMeta {
                 put(gravityXyz[2].toDouble())
             })
         }
+
+        if (magneticFieldUt != null && magneticFieldUt.size == 3) {
+            put("magneticFieldUt", JSONArray().apply {
+                put(magneticFieldUt[0].toDouble())
+                put(magneticFieldUt[1].toDouble())
+                put(magneticFieldUt[2].toDouble())
+            })
+        }
+
+        put("sensors", JSONObject().apply {
+            put("bumpCount", bumpCount)
+            put("maxTiltDeltaDeg", maxTiltDeltaDeg)
+            if (startLux != null) put("startLux", startLux.toDouble())
+            if (topHeadingDeg != null) put("topHeadingDeg", topHeadingDeg)
+            if (screenHeadingDeg != null) put("screenHeadingDeg", screenHeadingDeg)
+        })
     }
 }

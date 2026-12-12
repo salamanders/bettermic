@@ -29,7 +29,7 @@ object UploadProgressStore {
     private val AUDIO_WAV_REGEX = Regex("""^audio(?:_\d{3})?\.wav$""")
     private val AUDIO_FLAC_REGEX = Regex("""^audio(?:_\d{3})?\.flac$""")
     private val VIDEO_REGEX = Regex("""^video(?:_\d{3})?\.mp4$""")
-    private val METADATA_FILES = listOf("timestamps.csv", "video_frames.csv", "meta.json")
+    private val METADATA_FILES = listOf("timestamps.csv", "video_frames.csv", "sensors.csv", "meta.json")
 
     fun isAudioWavName(name: String): Boolean = AUDIO_WAV_REGEX.matches(name)
 

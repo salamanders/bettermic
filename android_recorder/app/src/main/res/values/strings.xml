@@ -8,8 +8,8 @@
     <string name="sync_now">Sync Now</string>
     <string name="notif_channel_name">BetterMic Recording</string>
     <string name="notif_recording_title">BetterMic recording raw audio</string>
-    <string name="notif_recording_text">48 kHz 24-bit stereo UNPROCESSED active</string>
-    <string name="notif_recording_video_text">48 kHz 24-bit stereo + front wide 4 fps video</string>
+    <string name="notif_recording_text">48 kHz 24-bit raw UNPROCESSED audio active</string>
+    <string name="notif_recording_video_text">48 kHz 24-bit raw audio + front wide 4 fps video</string>
     <string name="status_header_placeholder">Phone — • Battery —% • Pending: 0</string>
     <string name="status_header_format">%1$s • %2$d%% • %3$s • Pending: %4$d</string>
     <string name="mode_airplane_on">Airplane ON</string>

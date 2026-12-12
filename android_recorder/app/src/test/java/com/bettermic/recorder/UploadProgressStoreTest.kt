@@ -51,6 +51,7 @@ class UploadProgressStoreTest {
         File(dir, "video_000.mp4").writeBytes(byteArrayOf(7))
         File(dir, "timestamps.csv").writeText("a,b\n")
         File(dir, "video_frames.csv").writeText("c,d\n")
+        File(dir, "sensors.csv").writeText("e,f\n")
         File(dir, "meta.json").writeText("{}\n")
 
         val collected = UploadProgressStore.collectSessionFiles(dir, listOf(f1, f0))
@@ -62,6 +63,7 @@ class UploadProgressStoreTest {
                 "video_001.mp4",
                 "timestamps.csv",
                 "video_frames.csv",
+                "sensors.csv",
                 "meta.json"
             ),
             collected.map { it.name }

@@ -4,10 +4,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -46,7 +42,6 @@ class RawAudioRecorder(
         val bitsPerSample: Int,
         val totalFrames: Long,
         val micDescriptions: List<String>,
-        val gravityXyz: FloatArray?,
         val chunks: List<MediaChunkInfo> = emptyList()
     )
 
@@ -83,13 +78,11 @@ class RawAudioRecorder(
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         val tsFile = File(sessionDir, "timestamps.csv")
 
-        val gravitySampler = GravitySampler(context).apply { start() }
         val audioManager = context.getSystemService(AudioManager::class.java)
         val micDescriptions = describeBuiltInMics(audioManager)
 
         val setup = openBestAudioRecord(audioManager)
         if (setup == null) {
-            gravitySampler.stop()
             lastError = "Unable to open 48 kHz AudioRecord"
             running.set(false)
             return
@@ -177,7 +170,6 @@ class RawAudioRecorder(
             tsWriter.close()
             tsWriter = null
 
-            val gravity = gravitySampler.stop()
             result = Result(
                 audioSourceName = sourceName,
                 sampleRate = SAMPLE_RATE,
@@ -185,7 +177,6 @@ class RawAudioRecorder(
                 bitsPerSample = bitsPerSample,
                 totalFrames = totalFrames,
                 micDescriptions = micDescriptions,
-                gravityXyz = gravity,
                 chunks = chunks
             )
         } catch (t: Throwable) {
@@ -193,7 +184,6 @@ class RawAudioRecorder(
             lastError = t.message ?: t.javaClass.simpleName
             runCatching { writer?.close() }
             runCatching { tsWriter?.close() }
-            gravitySampler.stop()
         } finally {
             runCatching { audioRecord.release() }
         }
@@ -290,47 +280,6 @@ class RawAudioRecorder(
         val tempTenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
         val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
         return Pair(pct, tempTenths / 10.0f)
-    }
-
-    /** Captures average gravity vector over the first 3 seconds so offline code knows true vertical. */
-    private class GravitySampler(context: Context) : SensorEventListener {
-        private val sensorManager = context.getSystemService(SensorManager::class.java)
-        private val sensor = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
-            ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        private val sum = FloatArray(3)
-        private var count = 0
-        private var registered = false
-
-        fun start() {
-            if (sensor != null) {
-                registered = sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL)
-            }
-        }
-
-        @Synchronized
-        override fun onSensorChanged(event: SensorEvent) {
-            if (count < 45) {
-                sum[0] += event.values[0]
-                sum[1] += event.values[1]
-                sum[2] += event.values[2]
-                count++
-            } else if (registered) {
-                sensorManager.unregisterListener(this)
-                registered = false
-            }
-        }
-
-        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
-
-        @Synchronized
-        fun stop(): FloatArray? {
-            if (registered) {
-                sensorManager.unregisterListener(this)
-                registered = false
-            }
-            if (count == 0) return null
-            return floatArrayOf(sum[0] / count, sum[1] / count, sum[2] / count)
-        }
     }
 
     companion object {
