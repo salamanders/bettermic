@@ -39,9 +39,15 @@ object LanDropboxDiscovery {
     private const val TAG = "LanDropboxDiscovery"
     private const val PREFS_NAME = "bettermic_dropbox_prefs"
     private const val KEY_LAST_URL = "lastDropboxUrl"
+    private val SANITIZE_REGEX = Regex("[^a-z0-9_-]")
+    private val MODEL_CLEAN_REGEX = Regex("[^a-z0-9]")
+    private val HOP_IPV4_REGEX = Regex(
+        """^From\s+(\d{1,3}(?:\.\d{1,3}){3})""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)
+    )
 
     fun sanitizeId(raw: String): String {
-        val cleaned = raw.lowercase(Locale.US).replace(Regex("[^a-z0-9_-]"), "-")
+        val cleaned = raw.lowercase(Locale.US).replace(SANITIZE_REGEX, "-")
         return cleaned.trim('-').ifEmpty { "pixel4" }.take(32)
     }
 
@@ -52,17 +58,16 @@ object LanDropboxDiscovery {
             Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
         }.getOrNull().orEmpty()
         val suffix = if (androidId.length >= 6) androidId.takeLast(6) else "000000"
-        val model = Build.MODEL.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "").take(8)
+        val model = Build.MODEL.lowercase(Locale.US).replace(MODEL_CLEAN_REGEX, "").take(8)
             .ifEmpty { "p4" }
         return sanitizeId("$model-$suffix")
     }
 
-    fun lastDropboxUrl(context: Context): String? {
-        val stored = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    fun lastDropboxUrl(context: Context): String? =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_LAST_URL, null)
             ?.trim()
-        return if (stored.isNullOrEmpty()) null else stored
-    }
+            ?.ifEmpty { null }
 
     fun saveLastDropboxUrl(context: Context, url: String) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
@@ -165,9 +170,9 @@ object LanDropboxDiscovery {
                     }
                 }
 
-                val deadline = System.currentTimeMillis() + timeoutMs
+                val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
                 val buf = ByteArray(256)
-                while (System.currentTimeMillis() < deadline && !cancelled.get()) {
+                while (System.nanoTime() < deadlineNs && !cancelled.get()) {
                     val pkt = DatagramPacket(buf, buf.size)
                     val gotPacket = runCatching {
                         socket.receive(pkt)
@@ -185,16 +190,12 @@ object LanDropboxDiscovery {
                 null
             }
         }.onFailure { err ->
-            Log.d(TAG, "UDP discovery error: ${err.message}")
+            Log.d(TAG, "UDP discovery error", err)
         }.getOrNull()
     }
 
     fun parseHopIpv4(pingOutput: String): String? {
-        val match = Regex(
-            """^From\s+(\d{1,3}(?:\.\d{1,3}){3})""",
-            setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)
-        )
-            .find(pingOutput) ?: return null
+        val match = HOP_IPV4_REGEX.find(pingOutput) ?: return null
         val ip = match.groupValues[1]
         val parts = ip.split('.')
         if (parts.size != 4) return null
@@ -266,19 +267,11 @@ object LanDropboxDiscovery {
         if (fromLink != null) return fromLink.address
 
         return runCatching {
-            val ifaces = NetworkInterface.getNetworkInterfaces()
-            while (ifaces.hasMoreElements()) {
-                val iface = ifaces.nextElement()
-                if (!iface.isUp || iface.isLoopback) continue
-                val addrs = iface.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
-                        return@runCatching addr.address
-                    }
-                }
-            }
-            null
+            NetworkInterface.getNetworkInterfaces()?.asSequence()
+                ?.filter { it.isUp && !it.isLoopback }
+                ?.flatMap { it.inetAddresses.asSequence() }
+                ?.firstOrNull { it is Inet4Address && !it.isLoopbackAddress && it.isSiteLocalAddress }
+                ?.address
         }.getOrNull()
     }
 

@@ -9,6 +9,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.ServerSocket
+import kotlin.concurrent.thread
 
 class LanDropboxDiscoveryTest {
 
@@ -46,7 +47,7 @@ class LanDropboxDiscoveryTest {
     fun verifiesHealthEndpointOverLoopback() {
         val loopback = InetAddress.getLoopbackAddress()
         ServerSocket(0, 1, loopback).use { server ->
-            val thread = Thread {
+            val serverThread = thread(isDaemon = true) {
                 server.accept().use { sock ->
                     sock.getInputStream().bufferedReader().readLine()
                     val body = """{"service":"bettermic-dropbox","version":1}"""
@@ -54,9 +55,6 @@ class LanDropboxDiscoveryTest {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body"
                     sock.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
                 }
-            }.apply {
-                isDaemon = true
-                start()
             }
 
             assertTrue(
@@ -65,20 +63,17 @@ class LanDropboxDiscoveryTest {
                     timeoutMs = 1_000
                 )
             )
-            thread.join(1_000)
+            serverThread.join(1_000)
         }
 
         ServerSocket(0, 1, loopback).use { server ->
-            val thread = Thread {
+            val serverThread = thread(isDaemon = true) {
                 server.accept().use { sock ->
                     sock.getInputStream().bufferedReader().readLine()
                     val body = "not bettermic"
                     val resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n$body"
                     sock.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
                 }
-            }.apply {
-                isDaemon = true
-                start()
             }
 
             assertFalse(
@@ -87,7 +82,7 @@ class LanDropboxDiscoveryTest {
                     timeoutMs = 1_000
                 )
             )
-            thread.join(1_000)
+            serverThread.join(1_000)
         }
     }
 
@@ -99,7 +94,7 @@ class LanDropboxDiscoveryTest {
                 val httpPort = httpServer.localPort
                 val udpPort = udpServer.localPort
 
-                val httpThread = Thread {
+                val httpThread = thread(isDaemon = true) {
                     httpServer.accept().use { sock ->
                         sock.getInputStream().bufferedReader().readLine()
                         val body = """{"service":"bettermic-dropbox","version":1}"""
@@ -107,12 +102,9 @@ class LanDropboxDiscoveryTest {
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body"
                         sock.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
                     }
-                }.apply {
-                    isDaemon = true
-                    start()
                 }
 
-                val udpThread = Thread {
+                val udpThread = thread(isDaemon = true) {
                     val buf = ByteArray(256)
                     val req = DatagramPacket(buf, buf.size)
                     udpServer.receive(req)
@@ -122,9 +114,6 @@ class LanDropboxDiscoveryTest {
                             "${LanDropboxDiscovery.UDP_REPLY_PREFIX}$httpPort".toByteArray(Charsets.US_ASCII)
                         udpServer.send(DatagramPacket(reply, reply.size, req.address, req.port))
                     }
-                }.apply {
-                    isDaemon = true
-                    start()
                 }
 
                 val discovered = LanDropboxDiscovery.discoverViaUdp(
