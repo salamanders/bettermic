@@ -11,7 +11,7 @@ import java.security.MessageDigest
 import kotlin.math.abs
 
 /**
- * Pure-Kotlin RFC 9639 lossless FLAC encoder for 16-bit and 24-bit mono/stereo PCM WAV files.
+ * Pure-Kotlin RFC 9639 lossless FLAC encoder for 16-bit and 24-bit 1..8 channel PCM WAV files.
  *
  * Uses fixed linear prediction (orders 0..4) + RICE2 (5-bit Rice parameter) with automatic
  * VERBATIM fallback for extreme impulse blocks, plus compliant MD5, CRC-8, and CRC-16 checksums.
@@ -74,7 +74,7 @@ object FlacEncoder {
                 }
                 raf.seek(payloadPos + size + (size and 1L))
             }
-            require(sampleRate > 0 && channels in 1..2 && (bitsPerSample == 16 || bitsPerSample == 24)) {
+            require(sampleRate > 0 && channels in 1..8 && (bitsPerSample == 16 || bitsPerSample == 24)) {
                 "Unsupported WAV parameters: rate=$sampleRate ch=$channels bps=$bitsPerSample"
             }
             require(dataOffset >= 0L) { "Missing data chunk in ${wavFile.name}" }
@@ -83,7 +83,7 @@ object FlacEncoder {
     }
 
     /**
-     * Losslessly encodes a 16-bit or 24-bit mono/stereo PCM WAV file into a standard .flac file.
+     * Losslessly encodes a 16-bit or 24-bit 1..8 channel PCM WAV file into a standard .flac file.
      * Optional progressCallback receives values in [0f, 1f].
      */
     fun encodeWavToFlac(
@@ -283,8 +283,8 @@ object FlacEncoder {
         }
         bw.writeBits(sampleRateCode, 4)
 
-        // Channel assignment (4 bits): 0 = mono, 1 = independent stereo
-        val channelAssign = if (channels == 1) 0 else 1
+        // Channel assignment (4 bits): 0..7 = 1..8 independent channels (RFC 9639 Table 16)
+        val channelAssign = channels - 1
         bw.writeBits(channelAssign, 4)
 
         // Sample size code (3 bits): 4 = 16-bit, 6 = 24-bit

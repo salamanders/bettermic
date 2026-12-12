@@ -78,4 +78,62 @@ class FlacEncoderTest {
             assertArrayEquals("Decoded 24-bit PCM must match original byte-for-byte", origPcm, decPcm)
         }
     }
+
+    @Test
+    fun encodes24BitThreeChannelSignalsLosslessly() {
+        val wavFile = File(tempFolder.root, "mixed_24bit_3ch.wav")
+        val flacFile = File(tempFolder.root, "mixed_24bit_3ch.flac")
+
+        val frames = 4096 * 2 + 321
+        val rng = Random(99L)
+        val samples = FloatArray(frames * 3)
+        for (i in 0..<frames) {
+            samples[i * 3] = if (i < 4096) 0.0f else 0.125f
+            samples[i * 3 + 1] = (0.4 * sin(2.0 * PI * 440.0 * i / 48_000.0)).toFloat()
+            samples[i * 3 + 2] = (0.25 * sin(2.0 * PI * 1000.0 * i / 48_000.0) + (rng.nextFloat() - 0.5f) * 0.02f).toFloat()
+        }
+
+        WavWriter(wavFile, sampleRate = 48_000, channels = 3, bitsPerSample = 24).use { w ->
+            w.writeFloats(samples)
+        }
+
+        FlacEncoder.encodeWavToFlac(wavFile, flacFile)
+        assertTrue("3-ch FLAC should be smaller than WAV", flacFile.length() < wavFile.length())
+
+        val flacBytes = flacFile.readBytes()
+        assertEquals("fLaC", String(flacBytes, 0, 4, Charsets.US_ASCII))
+        // STREAMINFO bytes 8..41
+        val b10 = flacBytes[18].toInt() and 0xFF
+        val b11 = flacBytes[19].toInt() and 0xFF
+        val b12 = flacBytes[20].toInt() and 0xFF
+        val b13 = flacBytes[21].toInt() and 0xFF
+        val sampleRate = (b10 shl 12) or (b11 shl 4) or (b12 ushr 4)
+        val channels = ((b12 ushr 1) and 0x7) + 1
+        val bps = (((b12 and 1) shl 4) or (b13 ushr 4)) + 1
+        val totalSamples = ((b13.toLong() and 0xFL) shl 32) or
+            ((flacBytes[22].toLong() and 0xFFL) shl 24) or
+            ((flacBytes[23].toLong() and 0xFFL) shl 16) or
+            ((flacBytes[24].toLong() and 0xFFL) shl 8) or
+            (flacBytes[25].toLong() and 0xFFL)
+        assertEquals(48_000, sampleRate)
+        assertEquals(3, channels)
+        assertEquals(24, bps)
+        assertEquals(frames.toLong(), totalSamples)
+
+        val md5NonZero = (26..<42).any { flacBytes[it] != 0.toByte() }
+        assertTrue("STREAMINFO MD5 should be populated", md5NonZero)
+
+        // First frame header starts at offset 42: 2 bytes sync/flags, 1 byte block/rate, then channel assignment at byte 45
+        val channelAssign = (flacBytes[45].toInt() ushr 4) and 0xF
+        assertEquals(2, channelAssign)
+
+        val flacBin = File("/usr/bin/flac")
+        if (flacBin.exists()) {
+            val testProc = ProcessBuilder(flacBin.absolutePath, "-t", flacFile.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+            val testOut = testProc.inputStream.bufferedReader().readText()
+            assertEquals("flac -t failed:\n$testOut", 0, testProc.waitFor())
+        }
+    }
 }
