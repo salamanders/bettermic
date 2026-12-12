@@ -53,7 +53,10 @@ class UploadJobService : JobService() {
 
         val dropboxUrl = LanDropboxDiscovery.findDropboxUrl(applicationContext, cancelled)
         if (dropboxUrl == null) {
-            Log.i(TAG, "No BetterMic LAN dropbox found on port ${LanDropboxDiscovery.DEFAULT_PORT}; will retry.")
+            Log.i(
+                TAG,
+                "No BetterMic LAN dropbox found on port ${LanDropboxDiscovery.DEFAULT_PORT}; will retry."
+            )
             return true
         }
         val phoneId = LanDropboxDiscovery.phoneId(applicationContext)
@@ -92,8 +95,8 @@ class UploadJobService : JobService() {
             if (cancelled.get()) throw InterruptedException("Upload job stopped")
             val prev = progress[file.name]
             val matchesLedger = prev != null &&
-                prev.bytes == file.length() &&
-                prev.lastModifiedMs == file.lastModified()
+                    prev.bytes == file.length() &&
+                    prev.lastModifiedMs == file.lastModified()
             val sha = if (matchesLedger) prev.sha256 else SessionMeta.sha256Hex(file)
             val remote = UploadProgressStore.checkRemoteFile(
                 dropboxUrl = dropboxUrl,
@@ -104,12 +107,13 @@ class UploadJobService : JobService() {
                 expectedSha256 = sha
             )
             val alreadyUploaded = remote == RemoteCheckResult.EXISTS ||
-                (remote == RemoteCheckResult.UNSUPPORTED && matchesLedger)
+                    (remote == RemoteCheckResult.UNSUPPORTED && matchesLedger)
 
             if (alreadyUploaded) {
                 Log.i(TAG, "Skipping already uploaded ${file.name}")
                 if (!matchesLedger) {
-                    progress[file.name] = UploadedFileRecord(file.length(), file.lastModified(), sha)
+                    progress[file.name] =
+                        UploadedFileRecord(file.length(), file.lastModified(), sha)
                     UploadProgressStore.save(sessionDir, progress)
                 }
             } else {
@@ -138,7 +142,10 @@ class UploadJobService : JobService() {
             tmpFlac.delete()
             throw ie
         } catch (err: Throwable) {
-            Log.w(TAG, "FLAC encode failed for ${wavFile.name}, falling back to WAV: ${err.message}")
+            Log.w(
+                TAG,
+                "FLAC encode failed for ${wavFile.name}, falling back to WAV: ${err.message}"
+            )
             tmpFlac.delete()
             flacFile.delete()
             wavFile
@@ -227,7 +234,9 @@ class UploadJobService : JobService() {
             }
             val code = conn.responseCode
             if (code !in 200..299) {
-                val errBody = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
+                val errBody =
+                    runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull()
+                        .orEmpty()
                 throw IllegalStateException("Upload HTTP $code for ${file.name}: ${errBody.take(200)}")
             }
         } finally {
@@ -236,7 +245,8 @@ class UploadJobService : JobService() {
     }
 
     private fun readBatteryPct(): Int {
-        val intent = applicationContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val intent =
+            applicationContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
         return if (level >= 0 && scale > 0) (level * 100) / scale else -1
@@ -260,9 +270,9 @@ class UploadJobService : JobService() {
             return root.listFiles()
                 ?.filter { dir ->
                     dir.isDirectory &&
-                        !File(dir, UPLOADED_MARKER).exists() &&
-                        dir.name != activeSessionId &&
-                        UploadProgressStore.hasAnyAudioFile(dir)
+                            !File(dir, UPLOADED_MARKER).exists() &&
+                            dir.name != activeSessionId &&
+                            UploadProgressStore.hasAnyAudioFile(dir)
                 }
                 ?.sortedBy { it.name }
                 ?: emptyList()

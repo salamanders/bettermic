@@ -63,8 +63,15 @@ class SessionMetaTest {
         assertTrue(meta.getJSONObject("video").getBoolean("enabled"))
         assertEquals(24, meta.getJSONObject("audio").getInt("bitsPerSample"))
         assertEquals(2, meta.getJSONObject("audio").getJSONArray("chunks").length())
-        assertEquals("audio_001.wav", meta.getJSONObject("audio").getJSONArray("chunks").getJSONObject(1).getString("file"))
-        assertEquals(120L, meta.getJSONObject("video").getJSONArray("chunks").getJSONObject(1).getLong("startFrame"))
+        assertEquals(
+            "audio_001.wav",
+            meta.getJSONObject("audio").getJSONArray("chunks").getJSONObject(1).getString("file")
+        )
+        assertEquals(
+            120L,
+            meta.getJSONObject("video").getJSONArray("chunks").getJSONObject(1)
+                .getLong("startFrame")
+        )
         assertEquals(3, meta.getJSONArray("magneticFieldUt").length())
         val sensors = meta.getJSONObject("sensors")
         assertEquals(2, sensors.getInt("bumpCount"))

@@ -29,7 +29,8 @@ object UploadProgressStore {
     private val AUDIO_WAV_REGEX = Regex("""^audio(?:_\d{3})?\.wav$""")
     private val AUDIO_FLAC_REGEX = Regex("""^audio(?:_\d{3})?\.flac$""")
     private val VIDEO_REGEX = Regex("""^video(?:_\d{3})?\.mp4$""")
-    private val METADATA_FILES = listOf("timestamps.csv", "video_frames.csv", "sensors.csv", "meta.json")
+    private val METADATA_FILES =
+        listOf("timestamps.csv", "video_frames.csv", "sensors.csv", "meta.json")
 
     fun isAudioWavName(name: String): Boolean = AUDIO_WAV_REGEX.matches(name)
 
@@ -40,9 +41,9 @@ object UploadProgressStore {
     fun hasAnyAudioFile(dir: File): Boolean =
         dir.listFiles()?.any { f ->
             f.isFile && (
-                (isAudioWavName(f.name) && f.length() > WavWriter.HEADER_SIZE) ||
-                    (isAudioFlacName(f.name) && f.length() > 0L)
-                )
+                    (isAudioWavName(f.name) && f.length() > WavWriter.HEADER_SIZE) ||
+                            (isAudioFlacName(f.name) && f.length() > 0L)
+                    )
         } ?: false
 
     fun listAudioWavFiles(dir: File): List<File> =

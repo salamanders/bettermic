@@ -151,7 +151,10 @@ class FrontWideVideoRecorder(
                 }
             }, handler)
         } catch (t: Throwable) {
-            Log.w(TAG, "Front camera start error (attempt $attempt/$MAX_OPEN_ATTEMPTS): ${t.message}")
+            Log.w(
+                TAG,
+                "Front camera start error (attempt $attempt/$MAX_OPEN_ATTEMPTS): ${t.message}"
+            )
             if (running.get() && attempt < MAX_OPEN_ATTEMPTS) {
                 handler.postDelayed({ openWithRetry(attempt + 1) }, OPEN_RETRY_DELAY_MS)
             } else {
@@ -171,12 +174,17 @@ class FrontWideVideoRecorder(
             flush()
         }
 
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, chosenWidth, chosenHeight).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE_BPS)
-            setInteger(MediaFormat.KEY_FRAME_RATE, TARGET_FPS.roundToInt())
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-        }
+        val format =
+            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, chosenWidth, chosenHeight)
+                .apply {
+                    setInteger(
+                        MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                    )
+                    setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE_BPS)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, TARGET_FPS.roundToInt())
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                }
 
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -201,7 +209,10 @@ class FrontWideVideoRecorder(
                 override fun onConfigured(session: CameraCaptureSession) {
                     if (!running.get()) return
                     captureSession = session
-                    Log.i(TAG, "Camera2 session configured; aeComp=$aeComp, warmup=${AE_WARMUP_MS}ms")
+                    Log.i(
+                        TAG,
+                        "Camera2 session configured; aeComp=$aeComp, warmup=${AE_WARMUP_MS}ms"
+                    )
 
                     // Warm up AE briefly with -2 EV compensation, then lock AE/AWB and tick at 4 Hz
                     runCatching {
@@ -320,7 +331,13 @@ class FrontWideVideoRecorder(
             if (muxerStarted && chunkFramesWritten > 0L) {
                 runCatching { m.stop() }
                 synchronized(recordedChunks) {
-                    recordedChunks.add(MediaChunkInfo(currentFileName, chunkStartFrame, chunkFramesWritten))
+                    recordedChunks.add(
+                        MediaChunkInfo(
+                            currentFileName,
+                            chunkStartFrame,
+                            chunkFramesWritten
+                        )
+                    )
                 }
             } else {
                 File(sessionDir, currentFileName).delete()
@@ -336,6 +353,7 @@ class FrontWideVideoRecorder(
                     outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                         if (!running.get()) break
                     }
+
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         if (savedFormat == null) {
                             val fmt = codec.outputFormat
@@ -343,13 +361,15 @@ class FrontWideVideoRecorder(
                             openMuxer(chunkIndex, fmt)
                         }
                     }
+
                     outIndex >= 0 -> {
                         val encoded = codec.getOutputBuffer(outIndex)
                         if (encoded != null && bufInfo.size > 0 &&
                             (bufInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
                             muxerStarted
                         ) {
-                            val isKeyFrame = (bufInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                            val isKeyFrame =
+                                (bufInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                             if (chunkStartPtsUs >= 0L &&
                                 bufInfo.presentationTimeUs - chunkStartPtsUs >= chunkDurationUs
                             ) {
@@ -386,7 +406,11 @@ class FrontWideVideoRecorder(
                             }
                             val targetMuxer = muxer
                             if (targetMuxer != null) {
-                                targetMuxer.writeSampleData(videoTrackIndex, encoded, normalizedInfo)
+                                targetMuxer.writeSampleData(
+                                    videoTrackIndex,
+                                    encoded,
+                                    normalizedInfo
+                                )
                                 chunkFramesWritten++
                             }
                         }
@@ -470,7 +494,8 @@ class FrontWideVideoRecorder(
 
         fun computeSpotlightAeComp(chars: CameraCharacteristics, targetEv: Float): Int {
             val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: return 0
-            val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: return 0
+            val step =
+                chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: return 0
             if (step <= 0f) return 0
             val raw = (targetEv / step).roundToInt()
             return raw.coerceIn(range.lower, range.upper)

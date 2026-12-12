@@ -13,22 +13,34 @@ class SessionSensorLoggerTest {
     fun computesVectorAnglesAndHandlesZeroVectors() {
         assertEquals(
             0.0,
-            SessionSensorLogger.angleBetweenVectorsDeg(floatArrayOf(0f, 0f, 9.81f), floatArrayOf(0f, 0f, 9.81f)),
+            SessionSensorLogger.angleBetweenVectorsDeg(
+                floatArrayOf(0f, 0f, 9.81f),
+                floatArrayOf(0f, 0f, 9.81f)
+            ),
             1e-4
         )
         assertEquals(
             90.0,
-            SessionSensorLogger.angleBetweenVectorsDeg(floatArrayOf(0f, 9.81f, 0f), floatArrayOf(0f, 0f, 9.81f)),
+            SessionSensorLogger.angleBetweenVectorsDeg(
+                floatArrayOf(0f, 9.81f, 0f),
+                floatArrayOf(0f, 0f, 9.81f)
+            ),
             1e-4
         )
         assertEquals(
             180.0,
-            SessionSensorLogger.angleBetweenVectorsDeg(floatArrayOf(0f, 9.81f, 0f), floatArrayOf(0f, -9.81f, 0f)),
+            SessionSensorLogger.angleBetweenVectorsDeg(
+                floatArrayOf(0f, 9.81f, 0f),
+                floatArrayOf(0f, -9.81f, 0f)
+            ),
             1e-4
         )
         assertEquals(
             0.0,
-            SessionSensorLogger.angleBetweenVectorsDeg(floatArrayOf(0f, 0f, 0f), floatArrayOf(0f, 0f, 9.81f)),
+            SessionSensorLogger.angleBetweenVectorsDeg(
+                floatArrayOf(0f, 0f, 0f),
+                floatArrayOf(0f, 0f, 9.81f)
+            ),
             1e-4
         )
     }

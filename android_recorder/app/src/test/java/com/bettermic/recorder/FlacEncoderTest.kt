@@ -45,7 +45,10 @@ class FlacEncoderTest {
         }
 
         FlacEncoder.encodeWavToFlac(wavFile, flacFile)
-        assertTrue("FLAC output should be smaller than raw WAV", flacFile.length() < wavFile.length())
+        assertTrue(
+            "FLAC output should be smaller than raw WAV",
+            flacFile.length() < wavFile.length()
+        )
 
         // If system `flac` binary is present, verify strict RFC compliance + bit-exact round-trip
         val flacBin = File("/usr/bin/flac")
@@ -58,7 +61,12 @@ class FlacEncoderTest {
 
             val decodedWav = File(tempFolder.root, "decoded.wav")
             val decProc = ProcessBuilder(
-                flacBin.absolutePath, "-d", "-f", "-o", decodedWav.absolutePath, flacFile.absolutePath
+                flacBin.absolutePath,
+                "-d",
+                "-f",
+                "-o",
+                decodedWav.absolutePath,
+                flacFile.absolutePath
             ).redirectErrorStream(true).start()
             val decOut = decProc.inputStream.bufferedReader().readText()
             assertEquals("flac -d failed:\n$decOut", 0, decProc.waitFor())
@@ -75,7 +83,11 @@ class FlacEncoderTest {
                 decInfo.dataOffset.toInt(),
                 (decInfo.dataOffset + decInfo.dataBytes).toInt()
             )
-            assertArrayEquals("Decoded 24-bit PCM must match original byte-for-byte", origPcm, decPcm)
+            assertArrayEquals(
+                "Decoded 24-bit PCM must match original byte-for-byte",
+                origPcm,
+                decPcm
+            )
         }
     }
 
@@ -90,7 +102,8 @@ class FlacEncoderTest {
         for (i in 0..<frames) {
             samples[i * 3] = if (i < 4096) 0.0f else 0.125f
             samples[i * 3 + 1] = (0.4 * sin(2.0 * PI * 440.0 * i / 48_000.0)).toFloat()
-            samples[i * 3 + 2] = (0.25 * sin(2.0 * PI * 1000.0 * i / 48_000.0) + (rng.nextFloat() - 0.5f) * 0.02f).toFloat()
+            samples[i * 3 + 2] =
+                (0.25 * sin(2.0 * PI * 1000.0 * i / 48_000.0) + (rng.nextFloat() - 0.5f) * 0.02f).toFloat()
         }
 
         WavWriter(wavFile, sampleRate = 48_000, channels = 3, bitsPerSample = 24).use { w ->
@@ -111,10 +124,10 @@ class FlacEncoderTest {
         val channels = ((b12 ushr 1) and 0x7) + 1
         val bps = (((b12 and 1) shl 4) or (b13 ushr 4)) + 1
         val totalSamples = ((b13.toLong() and 0xFL) shl 32) or
-            ((flacBytes[22].toLong() and 0xFFL) shl 24) or
-            ((flacBytes[23].toLong() and 0xFFL) shl 16) or
-            ((flacBytes[24].toLong() and 0xFFL) shl 8) or
-            (flacBytes[25].toLong() and 0xFFL)
+                ((flacBytes[22].toLong() and 0xFFL) shl 24) or
+                ((flacBytes[23].toLong() and 0xFFL) shl 16) or
+                ((flacBytes[24].toLong() and 0xFFL) shl 8) or
+                (flacBytes[25].toLong() and 0xFFL)
         assertEquals(48_000, sampleRate)
         assertEquals(3, channels)
         assertEquals(24, bps)

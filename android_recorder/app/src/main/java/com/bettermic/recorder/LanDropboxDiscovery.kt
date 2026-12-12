@@ -52,7 +52,8 @@ object LanDropboxDiscovery {
             Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
         }.getOrNull().orEmpty()
         val suffix = if (androidId.length >= 6) androidId.takeLast(6) else "000000"
-        val model = Build.MODEL.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "").take(8).ifEmpty { "p4" }
+        val model = Build.MODEL.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "").take(8)
+            .ifEmpty { "p4" }
         return sanitizeId("$model-$suffix")
     }
 
@@ -108,7 +109,8 @@ object LanDropboxDiscovery {
             val upstreamIpv4 = upstreamPrivateIpv4Bytes(localIpv4)
             if (upstreamIpv4 != null) {
                 Log.i(TAG, "Checking upstream private LAN subnet for dropbox on port $port")
-                val upstreamUrl = scanSubnet(upstreamIpv4, port, cancelled = cancelled, skipSelfHost = false)
+                val upstreamUrl =
+                    scanSubnet(upstreamIpv4, port, cancelled = cancelled, skipSelfHost = false)
                 if (upstreamUrl != null) {
                     saveLastDropboxUrl(context, upstreamUrl)
                     return upstreamUrl
@@ -188,7 +190,10 @@ object LanDropboxDiscovery {
     }
 
     fun parseHopIpv4(pingOutput: String): String? {
-        val match = Regex("""^From\s+(\d{1,3}(?:\.\d{1,3}){3})""", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE))
+        val match = Regex(
+            """^From\s+(\d{1,3}(?:\.\d{1,3}){3})""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)
+        )
             .find(pingOutput) ?: return null
         val ip = match.groupValues[1]
         val parts = ip.split('.')
@@ -229,7 +234,11 @@ object LanDropboxDiscovery {
                         }.getOrDefault(false)
                         if (connected && found.get() == null && !cancelled.get()) {
                             val url = "http://$ip:$port"
-                            if (probeHealth(url, timeoutMs = 500) && found.compareAndSet(null, url)) {
+                            if (probeHealth(url, timeoutMs = 500) && found.compareAndSet(
+                                    null,
+                                    url
+                                )
+                            ) {
                                 finishLatch.countDown()
                             }
                         }
@@ -275,9 +284,10 @@ object LanDropboxDiscovery {
 
     private fun upstreamPrivateIpv4Bytes(localIpv4: ByteArray?): ByteArray? {
         return runCatching {
-            val proc = ProcessBuilder("/system/bin/ping", "-t", "2", "-c", "1", "-W", "1", "1.1.1.1")
-                .redirectErrorStream(true)
-                .start()
+            val proc =
+                ProcessBuilder("/system/bin/ping", "-t", "2", "-c", "1", "-W", "1", "1.1.1.1")
+                    .redirectErrorStream(true)
+                    .start()
             val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             proc.waitFor(2, TimeUnit.SECONDS)
             proc.destroyForcibly()

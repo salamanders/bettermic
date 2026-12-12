@@ -36,7 +36,7 @@ object FlacEncoder {
             raf.readFully(riff)
             require(
                 String(riff, 0, 4, Charsets.US_ASCII) == "RIFF" &&
-                    String(riff, 8, 4, Charsets.US_ASCII) == "WAVE"
+                        String(riff, 8, 4, Charsets.US_ASCII) == "WAVE"
             ) {
                 "Not a RIFF/WAVE file: ${wavFile.name}"
             }
@@ -50,7 +50,8 @@ object FlacEncoder {
             while (raf.filePointer + 8 <= raf.length()) {
                 raf.readFully(chunkHdr)
                 val id = String(chunkHdr, 0, 4, Charsets.US_ASCII)
-                val size = ByteBuffer.wrap(chunkHdr, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFF_FFFFL
+                val size = ByteBuffer.wrap(chunkHdr, 4, 4)
+                    .order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFF_FFFFL
                 val payloadPos = raf.filePointer
                 when (id) {
                     "fmt " -> {
@@ -66,6 +67,7 @@ object FlacEncoder {
                         bb.position(bb.position() + 6) // skip byteRate (4) + blockAlign (2)
                         bitsPerSample = bb.short.toInt() and 0xFFFF
                     }
+
                     "data" -> {
                         dataOffset = payloadPos
                         dataBytes = minOf(size, raf.length() - payloadPos)
@@ -106,7 +108,14 @@ object FlacEncoder {
         RandomAccessFile(flacFile, "rw").use { out ->
             out.setLength(0L)
             // Write fLaC magic + placeholder 34-byte STREAMINFO metadata block (last=1, type=0)
-            out.write(byteArrayOf('f'.code.toByte(), 'L'.code.toByte(), 'a'.code.toByte(), 'C'.code.toByte()))
+            out.write(
+                byteArrayOf(
+                    'f'.code.toByte(),
+                    'L'.code.toByte(),
+                    'a'.code.toByte(),
+                    'C'.code.toByte()
+                )
+            )
             out.write(ByteArray(4 + 34))
 
             BufferedInputStream(FileInputStream(wavFile), 65_536).use { input ->
@@ -158,7 +167,10 @@ object FlacEncoder {
                     framesRemaining -= actualFrames
                     frameIndex++
                     progressCallback?.invoke(
-                        ((totalSamples - framesRemaining).toFloat() / totalSamples.toFloat()).coerceIn(0f, 1f)
+                        ((totalSamples - framesRemaining).toFloat() / totalSamples.toFloat()).coerceIn(
+                            0f,
+                            1f
+                        )
                     )
                 }
             }
@@ -389,7 +401,7 @@ object FlacEncoder {
             k++
         }
 
-        // Estimate bit cost of FIXED vs VERBATIM subframe
+        // Estimate the bit cost of FIXED vs VERBATIM subframe
         var fixedBits = 8L + bestOrder.toLong() * bps + 2 + 4 + 5
         var overflow = false
         for (i in bestOrder..<n) {
@@ -458,17 +470,20 @@ object FlacEncoder {
                 bw.writeByte(0xC0 or ((value ushr 6).toInt() and 0x1F))
                 bw.writeByte(0x80 or (value.toInt() and 0x3F))
             }
+
             value < 0x10000L -> {
                 bw.writeByte(0xE0 or ((value ushr 12).toInt() and 0x0F))
                 bw.writeByte(0x80 or ((value ushr 6).toInt() and 0x3F))
                 bw.writeByte(0x80 or (value.toInt() and 0x3F))
             }
+
             value < 0x200000L -> {
                 bw.writeByte(0xF0 or ((value ushr 18).toInt() and 0x07))
                 bw.writeByte(0x80 or ((value ushr 12).toInt() and 0x3F))
                 bw.writeByte(0x80 or ((value ushr 6).toInt() and 0x3F))
                 bw.writeByte(0x80 or (value.toInt() and 0x3F))
             }
+
             else -> {
                 bw.writeByte(0xF8 or ((value ushr 24).toInt() and 0x03))
                 bw.writeByte(0x80 or ((value ushr 18).toInt() and 0x3F))
@@ -484,7 +499,8 @@ object FlacEncoder {
         for (b in bytes) {
             crc = crc xor (b.toInt() and 0xFF)
             repeat(8) {
-                crc = if ((crc and 0x80) != 0) ((crc shl 1) xor 0x07) and 0xFF else (crc shl 1) and 0xFF
+                crc =
+                    if ((crc and 0x80) != 0) ((crc shl 1) xor 0x07) and 0xFF else (crc shl 1) and 0xFF
             }
         }
         return crc
@@ -495,7 +511,8 @@ object FlacEncoder {
         for (b in bytes) {
             crc = crc xor ((b.toInt() and 0xFF) shl 8)
             repeat(8) {
-                crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x8005) and 0xFFFF else (crc shl 1) and 0xFFFF
+                crc =
+                    if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x8005) and 0xFFFF else (crc shl 1) and 0xFFFF
             }
         }
         return crc

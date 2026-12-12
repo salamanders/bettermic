@@ -42,8 +42,10 @@ class WavWriterTest {
 
         // Verify signed 24-bit encoding of first stereo frame (L=+0.5, R=-0.25)
         val raw = wavFile.readBytes()
-        val l = (raw[46].toInt() shl 16) or ((raw[45].toInt() and 0xFF) shl 8) or (raw[44].toInt() and 0xFF)
-        val r = (raw[49].toInt() shl 16) or ((raw[48].toInt() and 0xFF) shl 8) or (raw[47].toInt() and 0xFF)
+        val l =
+            (raw[46].toInt() shl 16) or ((raw[45].toInt() and 0xFF) shl 8) or (raw[44].toInt() and 0xFF)
+        val r =
+            (raw[49].toInt() shl 16) or ((raw[48].toInt() and 0xFF) shl 8) or (raw[47].toInt() and 0xFF)
         assertTrue("Left channel near +0.5 full scale: $l", l in 4_194_300..4_194_310)
         assertTrue("Right channel near -0.25 full scale: $r", r in -2_097_156..-2_097_148)
     }
@@ -100,16 +102,24 @@ class WavWriterTest {
         chunked.close()
 
         assertEquals(275L, chunked.totalFramesWritten)
-        assertEquals(listOf("audio_000.wav", "audio_001.wav", "audio_002.wav"), chunks.map { it.fileName })
+        assertEquals(
+            listOf("audio_000.wav", "audio_001.wav", "audio_002.wav"),
+            chunks.map { it.fileName })
         assertEquals(listOf(0L, 100L, 200L), chunks.map { it.startFrame })
         assertEquals(listOf(100L, 100L, 75L), chunks.map { it.frames })
 
         // Compare concatenated chunk PCM bytes against a continuous single-file WavWriter
         val singleWav = File(dir, "single.wav")
-        WavWriter(singleWav, sampleRate = 48_000, channels = channels, bitsPerSample = 24).use { single ->
+        WavWriter(
+            singleWav,
+            sampleRate = 48_000,
+            channels = channels,
+            bitsPerSample = 24
+        ).use { single ->
             single.writeFloats(input)
         }
-        val expectedPcm = singleWav.readBytes().copyOfRange(WavWriter.HEADER_SIZE, singleWav.length().toInt())
+        val expectedPcm =
+            singleWav.readBytes().copyOfRange(WavWriter.HEADER_SIZE, singleWav.length().toInt())
         val actualPcm = chunks.flatMap { info ->
             val wav = File(dir, info.fileName)
             val parsed = FlacEncoder.readWavInfo(wav)

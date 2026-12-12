@@ -53,7 +53,8 @@ class RecorderForegroundService : Service() {
     private val statusTicker = object : Runnable {
         override fun run() {
             if (currentState.isRecording) {
-                val elapsed = (SystemClock.elapsedRealtimeNanos() - startBootTimeNs) / 1_000_000_000L
+                val elapsed =
+                    (SystemClock.elapsedRealtimeNanos() - startBootTimeNs) / 1_000_000_000L
                 val err = audioRecorder?.errorMessage ?: videoRecorder?.errorMessage ?: ""
                 publishState(
                     currentState.copy(
@@ -74,10 +75,12 @@ class RecorderForegroundService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 val enableVideo = intent.getBooleanExtra(EXTRA_RECORD_VIDEO, false)
-                val chunkMs = intent.getLongExtra(EXTRA_CHUNK_DURATION_MS, DEFAULT_CHUNK_DURATION_MS)
-                    .let { if (it > 0L) it else DEFAULT_CHUNK_DURATION_MS }
+                val chunkMs =
+                    intent.getLongExtra(EXTRA_CHUNK_DURATION_MS, DEFAULT_CHUNK_DURATION_MS)
+                        .let { if (it > 0L) it else DEFAULT_CHUNK_DURATION_MS }
                 startRecordingSession(enableVideo, chunkMs)
             }
+
             ACTION_STOP -> {
                 stopRecordingSession()
                 stopSelf()
@@ -100,10 +103,11 @@ class RecorderForegroundService : Service() {
         startForeground(NOTIF_ID, notif, fgsType)
 
         val pm = getSystemService(PowerManager::class.java)
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BetterMic:RecordingWakeLock").apply {
-            setReferenceCounted(false)
-            acquire(6 * 60 * 60 * 1000L)
-        }
+        wakeLock =
+            pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BetterMic:RecordingWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(6 * 60 * 60 * 1000L)
+            }
 
         val phoneId = LanDropboxDiscovery.phoneId(this)
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -119,7 +123,8 @@ class RecorderForegroundService : Service() {
         sensorLogger = SessionSensorLogger(this, sessionDir).apply { start() }
         audioRecorder = RawAudioRecorder(this, sessionDir, chunkDurationMs).apply { start() }
         if (enableVideo) {
-            videoRecorder = FrontWideVideoRecorder(this, sessionDir, chunkDurationMs).apply { start() }
+            videoRecorder =
+                FrontWideVideoRecorder(this, sessionDir, chunkDurationMs).apply { start() }
         }
 
         publishState(

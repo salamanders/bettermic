@@ -126,7 +126,12 @@ class SessionSensorLogger(
             if (!running) return
             when (event.sensor.type) {
                 Sensor.TYPE_MAGNETIC_FIELD -> handleMagnetometer(event.values)
-                Sensor.TYPE_ACCELEROMETER -> handleAccelerometer(event.values, event.timestamp, nowMs)
+                Sensor.TYPE_ACCELEROMETER -> handleAccelerometer(
+                    event.values,
+                    event.timestamp,
+                    nowMs
+                )
+
                 Sensor.TYPE_LIGHT -> handleLight(event.values[0], event.timestamp, nowMs)
             }
         }
@@ -345,7 +350,8 @@ class SessionSensorLogger(
 
         fun computeCompassHeadings(gravity: FloatArray, mag: FloatArray): CompassHeadings {
             if (gravity.size < 3 || mag.size < 3) return CompassHeadings(null, null)
-            val gNorm = sqrt((gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]).toDouble())
+            val gNorm =
+                sqrt((gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]).toDouble())
             if (gNorm < 1e-3) return CompassHeadings(null, null)
 
             // Stationary accelerometer points along world Up
@@ -368,7 +374,8 @@ class SessionSensorLogger(
             val nz = ux * ey - uy * ex
 
             val topHeading = if (abs(uy) < 0.9) normalizeDeg(atan2(ey, ny) * 180.0 / PI) else null
-            val screenHeading = if (abs(uz) < 0.9) normalizeDeg(atan2(ez, nz) * 180.0 / PI) else null
+            val screenHeading =
+                if (abs(uz) < 0.9) normalizeDeg(atan2(ez, nz) * 180.0 / PI) else null
             return CompassHeadings(topHeading, screenHeading)
         }
 

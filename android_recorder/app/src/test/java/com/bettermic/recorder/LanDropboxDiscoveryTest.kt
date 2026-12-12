@@ -50,7 +50,8 @@ class LanDropboxDiscoveryTest {
                 server.accept().use { sock ->
                     sock.getInputStream().bufferedReader().readLine()
                     val body = """{"service":"bettermic-dropbox","version":1}"""
-                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body"
+                    val resp =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body"
                     sock.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
                 }
             }.apply {
@@ -58,7 +59,12 @@ class LanDropboxDiscoveryTest {
                 start()
             }
 
-            assertTrue(LanDropboxDiscovery.probeHealth("http://127.0.0.1:${server.localPort}", timeoutMs = 1_000))
+            assertTrue(
+                LanDropboxDiscovery.probeHealth(
+                    "http://127.0.0.1:${server.localPort}",
+                    timeoutMs = 1_000
+                )
+            )
             thread.join(1_000)
         }
 
@@ -75,7 +81,12 @@ class LanDropboxDiscoveryTest {
                 start()
             }
 
-            assertFalse(LanDropboxDiscovery.probeHealth("http://127.0.0.1:${server.localPort}", timeoutMs = 1_000))
+            assertFalse(
+                LanDropboxDiscovery.probeHealth(
+                    "http://127.0.0.1:${server.localPort}",
+                    timeoutMs = 1_000
+                )
+            )
             thread.join(1_000)
         }
     }
@@ -92,7 +103,8 @@ class LanDropboxDiscoveryTest {
                     httpServer.accept().use { sock ->
                         sock.getInputStream().bufferedReader().readLine()
                         val body = """{"service":"bettermic-dropbox","version":1}"""
-                        val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body"
+                        val resp =
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body"
                         sock.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
                     }
                 }.apply {
@@ -106,7 +118,8 @@ class LanDropboxDiscoveryTest {
                     udpServer.receive(req)
                     val msg = String(req.data, req.offset, req.length, Charsets.US_ASCII)
                     if (msg == LanDropboxDiscovery.UDP_PROBE_MSG) {
-                        val reply = "${LanDropboxDiscovery.UDP_REPLY_PREFIX}$httpPort".toByteArray(Charsets.US_ASCII)
+                        val reply =
+                            "${LanDropboxDiscovery.UDP_REPLY_PREFIX}$httpPort".toByteArray(Charsets.US_ASCII)
                         udpServer.send(DatagramPacket(reply, reply.size, req.address, req.port))
                     }
                 }.apply {

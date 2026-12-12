@@ -178,16 +178,27 @@ class MainActivity : Activity() {
         }
 
         cameraPreview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+            override fun onSurfaceTextureAvailable(
+                surface: SurfaceTexture,
+                width: Int,
+                height: Int
+            ) {
                 if (chkStageVideo.isChecked && !RecorderForegroundService.currentState.isRecording) {
                     startPreviewIfReady()
                 }
             }
-            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
+
+            override fun onSurfaceTextureSizeChanged(
+                surface: SurfaceTexture,
+                width: Int,
+                height: Int
+            ) = Unit
+
             override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                 stopPreview()
                 return true
             }
+
             override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
         }
 
@@ -231,12 +242,14 @@ class MainActivity : Activity() {
                     mainHandler.postDelayed(stopHoldRunnable, 2_000L)
                     true
                 }
+
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(stopHoldRunnable)
                     btnHoldToStop.text = getString(R.string.hold_to_stop)
                     mainHandler.postDelayed(hideBlackoutControlsRunnable, 4_000L)
                     true
                 }
+
                 else -> false
             }
         }
@@ -332,7 +345,10 @@ class MainActivity : Activity() {
         val cm = getSystemService(CameraManager::class.java)
         val frontId = FrontWideVideoRecorder.findFrontCameraId(cm) ?: return
         val chars = cm.getCameraCharacteristics(frontId)
-        val aeComp = FrontWideVideoRecorder.computeSpotlightAeComp(chars, FrontWideVideoRecorder.TARGET_EV_OFFSET)
+        val aeComp = FrontWideVideoRecorder.computeSpotlightAeComp(
+            chars,
+            FrontWideVideoRecorder.TARGET_EV_OFFSET
+        )
 
         previewActive = true
         val thread = HandlerThread("BetterMicPreview").apply { start() }
@@ -362,15 +378,27 @@ class MainActivity : Activity() {
                                 if (!previewActive || previewCamera !== camera) return
                                 previewSession = session
                                 runCatching {
-                                    val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                        addTarget(surface)
-                                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, aeComp)
-                                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                                    }.build()
+                                    val req =
+                                        camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                                            .apply {
+                                                addTarget(surface)
+                                                set(
+                                                    CaptureRequest.CONTROL_AE_MODE,
+                                                    CaptureRequest.CONTROL_AE_MODE_ON
+                                                )
+                                                set(
+                                                    CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                                                    aeComp
+                                                )
+                                                set(
+                                                    CaptureRequest.CONTROL_AF_MODE,
+                                                    CaptureRequest.CONTROL_AF_MODE_OFF
+                                                )
+                                            }.build()
                                     session.setRepeatingRequest(req, null, handler)
                                 }
                             }
+
                             override fun onConfigureFailed(session: CameraCaptureSession) = Unit
                         }
                     )
@@ -422,11 +450,15 @@ class MainActivity : Activity() {
     private fun refreshHeader() {
         val phoneId = LanDropboxDiscovery.phoneId(this)
         val lastUrl = LanDropboxDiscovery.lastDropboxUrl(this)
-        val pending = UploadJobService.listPendingSessionDirs(UploadJobService.sessionsDir(this)).size
+        val pending =
+            UploadJobService.listPendingSessionDirs(UploadJobService.sessionsDir(this)).size
         val batt = readBatteryPct()
-        val airplane = Settings.Global.getInt(contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
-        val modeTag = getString(if (airplane) R.string.mode_airplane_on else R.string.mode_radios_on)
-        statusHeader.text = getString(R.string.status_header_format, phoneId, batt, modeTag, pending)
+        val airplane =
+            Settings.Global.getInt(contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
+        val modeTag =
+            getString(if (airplane) R.string.mode_airplane_on else R.string.mode_radios_on)
+        statusHeader.text =
+            getString(R.string.status_header_format, phoneId, batt, modeTag, pending)
         uploadDetailText.text = if (lastUrl != null) {
             getString(R.string.dropbox_last_summary, lastUrl)
         } else {

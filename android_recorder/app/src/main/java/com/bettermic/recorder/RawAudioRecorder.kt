@@ -149,8 +149,10 @@ class RawAudioRecorder(
                     lastTsLogMs = nowMs
                     val ok = audioRecord.getTimestamp(audioTs, AudioTimestamp.TIMEBASE_BOOTTIME)
                     val (battPct, tempC) = readBatteryStats()
-                    val framePos = if (ok == AudioRecord.SUCCESS) audioTs.framePosition else writer.totalFramesWritten
-                    val bootNs = if (ok == AudioRecord.SUCCESS) audioTs.nanoTime else SystemClock.elapsedRealtimeNanos()
+                    val framePos =
+                        if (ok == AudioRecord.SUCCESS) audioTs.framePosition else writer.totalFramesWritten
+                    val bootNs =
+                        if (ok == AudioRecord.SUCCESS) audioTs.nanoTime else SystemClock.elapsedRealtimeNanos()
                     tsWriter.write("$framePos,$bootNs,${System.currentTimeMillis()},$battPct,$tempC\n")
                     tsWriter.flush()
                 }
@@ -208,23 +210,74 @@ class RawAudioRecorder(
     @SuppressLint("MissingPermission")
     private fun openBestAudioRecord(audioManager: AudioManager): RecordSetup? {
         val candidates = listOf(
-            CaptureCandidate(MediaRecorder.AudioSource.UNPROCESSED, "UNPROCESSED", 3, 0x7, true, true),
-            CaptureCandidate(MediaRecorder.AudioSource.UNPROCESSED, "UNPROCESSED", 3, 0x7, true, false),
-            CaptureCandidate(MediaRecorder.AudioSource.UNPROCESSED, "UNPROCESSED", 2, AudioFormat.CHANNEL_IN_STEREO, false, true),
-            CaptureCandidate(MediaRecorder.AudioSource.UNPROCESSED, "UNPROCESSED", 2, AudioFormat.CHANNEL_IN_STEREO, false, false),
-            CaptureCandidate(MediaRecorder.AudioSource.UNPROCESSED, "UNPROCESSED", 1, AudioFormat.CHANNEL_IN_MONO, false, true),
-            CaptureCandidate(MediaRecorder.AudioSource.VOICE_RECOGNITION, "VOICE_RECOGNITION", 2, AudioFormat.CHANNEL_IN_STEREO, false, true),
-            CaptureCandidate(MediaRecorder.AudioSource.MIC, "MIC", 1, AudioFormat.CHANNEL_IN_MONO, false, false)
+            CaptureCandidate(
+                MediaRecorder.AudioSource.UNPROCESSED, "UNPROCESSED", 3, 0x7,
+                isIndexMask = true,
+                useFloat = true
+            ),
+            CaptureCandidate(
+                source = MediaRecorder.AudioSource.UNPROCESSED,
+                sourceName = "UNPROCESSED",
+                channels = 3,
+                mask = 0x7,
+                isIndexMask = true,
+                useFloat = false
+            ),
+            CaptureCandidate(
+                source = MediaRecorder.AudioSource.UNPROCESSED,
+                sourceName = "UNPROCESSED",
+                channels = 2,
+                mask = AudioFormat.CHANNEL_IN_STEREO,
+                isIndexMask = false,
+                useFloat = true
+            ),
+            CaptureCandidate(
+                source = MediaRecorder.AudioSource.UNPROCESSED,
+                sourceName = "UNPROCESSED",
+                channels = 2,
+                mask = AudioFormat.CHANNEL_IN_STEREO,
+                isIndexMask = false,
+                useFloat = false
+            ),
+            CaptureCandidate(
+                source = MediaRecorder.AudioSource.UNPROCESSED,
+                sourceName = "UNPROCESSED",
+                channels = 1,
+                mask = AudioFormat.CHANNEL_IN_MONO,
+                isIndexMask = false,
+                useFloat = true
+            ),
+            CaptureCandidate(
+                source = MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                sourceName = "VOICE_RECOGNITION",
+                channels = 2,
+                mask = AudioFormat.CHANNEL_IN_STEREO,
+                isIndexMask = false,
+                useFloat = true
+            ),
+            CaptureCandidate(
+                source = MediaRecorder.AudioSource.MIC,
+                sourceName = "MIC",
+                channels = 1,
+                mask = AudioFormat.CHANNEL_IN_MONO,
+                isIndexMask = false,
+                useFloat = false
+            )
         )
         val builtInMic = audioManager
             .getDevices(AudioManager.GET_DEVICES_INPUTS)
             .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
 
         for (cand in candidates) {
-            val encoding = if (cand.useFloat) AudioFormat.ENCODING_PCM_FLOAT else AudioFormat.ENCODING_PCM_16BIT
+            val encoding =
+                if (cand.useFloat) AudioFormat.ENCODING_PCM_FLOAT else AudioFormat.ENCODING_PCM_16BIT
             val bytesPerSample = if (cand.useFloat) 4 else 2
             val minBuf = if (cand.isIndexMask) {
-                val stereoMinBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_STEREO, encoding)
+                val stereoMinBuf = AudioRecord.getMinBufferSize(
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_STEREO,
+                    encoding
+                )
                 if (stereoMinBuf <= 0) continue
                 (stereoMinBuf * cand.channels + 1) / 2
             } else {
@@ -255,7 +308,10 @@ class RawAudioRecorder(
                 if (!cand.isIndexMask && builtInMic != null) {
                     rec.preferredDevice = builtInMic
                 }
-                Log.i(TAG, "Opened AudioRecord: source=${cand.sourceName} ch=${cand.channels} float=${cand.useFloat} buf=$targetBuf")
+                Log.i(
+                    TAG,
+                    "Opened AudioRecord: source=${cand.sourceName} ch=${cand.channels} float=${cand.useFloat} buf=$targetBuf"
+                )
                 return RecordSetup(rec, cand.sourceName, cand.channels, cand.useFloat)
             }
             rec?.release()

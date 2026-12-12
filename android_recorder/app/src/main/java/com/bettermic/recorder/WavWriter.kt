@@ -225,7 +225,8 @@ class ChunkedWavWriter(
                 rotateChunk()
                 continue
             }
-            val sliceSamples = minOf(remaining.toLong(), framesLeft * channels).toInt().coerceAtLeast(1)
+            val sliceSamples =
+                minOf(remaining.toLong(), framesLeft * channels).toInt().coerceAtLeast(1)
             writeSlice(current, sliceSamples, pos)
             pos += sliceSamples
             remaining -= sliceSamples
