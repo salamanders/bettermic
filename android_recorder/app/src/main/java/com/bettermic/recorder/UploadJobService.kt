@@ -6,9 +6,6 @@ import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import android.os.BatteryManager
 import android.os.Build
 import android.util.Log
 import org.json.JSONArray
@@ -17,8 +14,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 
 /**
  * Zero-dependency Wi-Fi uploader powered by Android's built-in JobScheduler.
@@ -29,15 +26,20 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class UploadJobService : JobService() {
 
+    private data class UploadedFile(
+        val name: String,
+        val bytes: Long,
+        val sha256: String
+    )
+
     private val cancelled = AtomicBoolean(false)
     private var workerThread: Thread? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
         cancelled.set(false)
-        workerThread = Thread({
-            val needsRetry = runUploadPass()
-            jobFinished(params, needsRetry)
-        }, "BetterMicUploadJob").apply { start() }
+        workerThread = thread(name = "BetterMicUploadJob") {
+            jobFinished(params, runUploadPass())
+        }
         return true // work continues asynchronously on workerThread
     }
 
@@ -69,8 +71,10 @@ class UploadJobService : JobService() {
                 File(sessionDir, RECORDING_MARKER).delete()
                 File(sessionDir, UPLOADED_MARKER).writeText("${System.currentTimeMillis()}\n")
                 Log.i(TAG, "Uploaded session ${sessionDir.name} successfully")
-            } catch (t: Throwable) {
-                Log.w(TAG, "Upload failed for ${sessionDir.name}: ${t.message}")
+            } catch (_: InterruptedException) {
+                return true
+            } catch (err: Exception) {
+                Log.w(TAG, "Upload failed for ${sessionDir.name}", err)
                 anyFailed = true
             }
         }
@@ -90,7 +94,7 @@ class UploadJobService : JobService() {
         require(files.isNotEmpty()) { "Session directory ${sessionDir.name} has no files to upload" }
 
         val progress = UploadProgressStore.load(sessionDir)
-        val uploadedMeta = mutableListOf<Triple<String, Long, String>>()
+        val uploadedMeta = mutableListOf<UploadedFile>()
         for (file in files) {
             if (cancelled.get()) throw InterruptedException("Upload job stopped")
             val prev = progress[file.name]
@@ -121,31 +125,27 @@ class UploadJobService : JobService() {
                 progress[file.name] = UploadedFileRecord(file.length(), file.lastModified(), sha)
                 UploadProgressStore.save(sessionDir, progress)
             }
-            uploadedMeta.add(Triple(file.name, file.length(), sha))
+            uploadedMeta.add(UploadedFile(file.name, file.length(), sha))
         }
 
         postLocalStatus(dropboxUrl, phoneId, sessionId, uploadedMeta)
     }
 
     private fun prepareAudioFile(sessionDir: File, wavFile: File): File {
-        val flacFile = File(sessionDir, wavFile.name.removeSuffix(".wav") + ".flac")
+        val flacFile = File(sessionDir, "${wavFile.nameWithoutExtension}.flac")
         if (flacFile.exists() && flacFile.length() > 0L) {
             return flacFile
         }
         val tmpFlac = File(sessionDir, ".${flacFile.name}.tmp")
         return try {
             FlacEncoder.encodeWavToFlac(wavFile, tmpFlac)
-            if (flacFile.exists()) flacFile.delete()
-            check(tmpFlac.renameTo(flacFile)) { "Failed to rename ${tmpFlac.name}" }
+            moveFileAtomically(tmpFlac, flacFile)
             flacFile
         } catch (ie: InterruptedException) {
             tmpFlac.delete()
             throw ie
-        } catch (err: Throwable) {
-            Log.w(
-                TAG,
-                "FLAC encode failed for ${wavFile.name}, falling back to WAV: ${err.message}"
-            )
+        } catch (err: Exception) {
+            Log.w(TAG, "FLAC encode failed for ${wavFile.name}, falling back to WAV", err)
             tmpFlac.delete()
             flacFile.delete()
             wavFile
@@ -159,8 +159,7 @@ class UploadJobService : JobService() {
         file: File,
         sha256: String
     ) {
-        val base = dropboxUrl.trim().trimEnd('/')
-        val url = URI("$base/upload/${enc(sessionId)}/${enc(phoneId)}/${enc(file.name)}").toURL()
+        val url = UploadProgressStore.uploadUrl(dropboxUrl, sessionId, phoneId, file.name)
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "PUT"
             doOutput = true
@@ -178,7 +177,7 @@ class UploadJobService : JobService() {
         dropboxUrl: String,
         phoneId: String,
         sessionId: String,
-        files: List<Triple<String, Long, String>>
+        files: List<UploadedFile>
     ) {
         val base = dropboxUrl.trim().trimEnd('/')
         val url = URI("$base/status").toURL()
@@ -186,15 +185,15 @@ class UploadJobService : JobService() {
             put("sessionId", sessionId)
             put("phoneId", phoneId)
             put("deviceModel", Build.MODEL)
-            put("batteryPct", readBatteryPct())
+            put("batteryPct", applicationContext.readBatteryPct())
             put("uploadedAtMs", System.currentTimeMillis())
-            put("hasVideo", files.any { UploadProgressStore.isVideoName(it.first) })
+            put("hasVideo", files.any { UploadProgressStore.isVideoName(it.name) })
             put("files", JSONArray().apply {
-                for ((name, bytes, sha) in files) {
+                for (f in files) {
                     put(JSONObject().apply {
-                        put("name", name)
-                        put("bytes", bytes)
-                        put("sha256", sha)
+                        put("name", f.name)
+                        put("bytes", f.bytes)
+                        put("sha256", f.sha256)
                     })
                 }
             })
@@ -235,7 +234,8 @@ class UploadJobService : JobService() {
             val code = conn.responseCode
             if (code !in 200..299) {
                 val errBody =
-                    runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull()
+                    runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }
+                        .getOrNull()
                         .orEmpty()
                 throw IllegalStateException("Upload HTTP $code for ${file.name}: ${errBody.take(200)}")
             }
@@ -243,16 +243,6 @@ class UploadJobService : JobService() {
             conn.disconnect()
         }
     }
-
-    private fun readBatteryPct(): Int {
-        val intent =
-            applicationContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        return if (level >= 0 && scale > 0) (level * 100) / scale else -1
-    }
-
-    private fun enc(s: String) = URLEncoder.encode(s, Charsets.UTF_8)
 
     companion object {
         private const val TAG = "UploadJobService"

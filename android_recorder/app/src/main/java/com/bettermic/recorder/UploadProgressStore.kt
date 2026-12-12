@@ -4,6 +4,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URL
 import java.net.URLEncoder
 
 data class UploadedFileRecord(
@@ -58,38 +59,26 @@ object UploadProgressStore {
                 if (!flac.isFile || !isAudioFlacName(flac.name) || flac.length() <= 0L) {
                     false
                 } else {
-                    val wav = File(dir, flac.name.removeSuffix(".flac") + ".wav")
+                    val wav = File(dir, "${flac.nameWithoutExtension}.wav")
                     !wav.exists() || wav.length() <= WavWriter.HEADER_SIZE
                 }
             }
             ?.sortedBy { it.name }
             ?: emptyList()
 
-    fun collectSessionFiles(dir: File, preparedAudioFiles: List<File>): List<File> {
-        val seen = LinkedHashSet<String>()
-        val result = mutableListOf<File>()
-
-        fun addIfValid(file: File) {
-            if (file.isFile && file.length() > 0L && seen.add(file.name)) {
-                result.add(file)
+    fun collectSessionFiles(dir: File, preparedAudioFiles: List<File>): List<File> =
+        buildList {
+            addAll(preparedAudioFiles.sortedBy { it.name })
+            dir.listFiles()
+                ?.filter { it.isFile && isVideoName(it.name) }
+                ?.sortedBy { it.name }
+                ?.let(::addAll)
+            for (metaName in METADATA_FILES) {
+                add(File(dir, metaName))
             }
         }
-
-        for (audio in preparedAudioFiles.sortedBy { it.name }) {
-            addIfValid(audio)
-        }
-        val videos = dir.listFiles()
-            ?.filter { it.isFile && isVideoName(it.name) && it.length() > 0L }
-            ?.sortedBy { it.name }
-            ?: emptyList()
-        for (video in videos) {
-            addIfValid(video)
-        }
-        for (metaName in METADATA_FILES) {
-            addIfValid(File(dir, metaName))
-        }
-        return result
-    }
+            .filter { it.isFile && it.length() > 0L }
+            .distinctBy { it.name }
 
     fun load(sessionDir: File): MutableMap<String, UploadedFileRecord> {
         val file = File(sessionDir, PROGRESS_FILE)
@@ -98,10 +87,8 @@ object UploadProgressStore {
             val root = JSONObject(file.readText(Charsets.UTF_8))
             val filesObj = root.optJSONObject("files") ?: return@runCatching mutableMapOf()
             val out = mutableMapOf<String, UploadedFileRecord>()
-            val keys = filesObj.keys()
-            while (keys.hasNext()) {
-                val name = keys.next()
-                val item = filesObj.optJSONObject(name) ?: continue
+            filesObj.keys().forEach { name ->
+                val item = filesObj.optJSONObject(name) ?: return@forEach
                 val bytes = item.optLong("bytes", -1L)
                 val lastModified = item.optLong("lastModifiedMs", -1L)
                 val sha = item.optString("sha256", "")
@@ -129,10 +116,17 @@ object UploadProgressStore {
         val tmp = File(sessionDir, "$PROGRESS_FILE.tmp")
         val target = File(sessionDir, PROGRESS_FILE)
         tmp.writeText(root, Charsets.UTF_8)
-        if (!tmp.renameTo(target)) {
-            target.writeText(root, Charsets.UTF_8)
-            tmp.delete()
-        }
+        moveFileAtomically(tmp, target)
+    }
+
+    fun uploadUrl(
+        dropboxUrl: String,
+        sessionId: String,
+        phoneId: String,
+        fileName: String
+    ): URL {
+        val base = dropboxUrl.trim().trimEnd('/')
+        return URI("$base/upload/${enc(sessionId)}/${enc(phoneId)}/${enc(fileName)}").toURL()
     }
 
     fun checkRemoteFile(
@@ -144,10 +138,7 @@ object UploadProgressStore {
         expectedSha256: String,
         timeoutMs: Int = 10_000
     ): RemoteCheckResult {
-        val base = dropboxUrl.trim().trimEnd('/')
-        val url = URI(
-            "$base/upload/${enc(sessionId)}/${enc(phoneId)}/${enc(fileName)}"
-        ).toURL()
+        val url = uploadUrl(dropboxUrl, sessionId, phoneId, fileName)
         val conn = runCatching { url.openConnection() as HttpURLConnection }.getOrNull()
             ?: return RemoteCheckResult.MISSING
 

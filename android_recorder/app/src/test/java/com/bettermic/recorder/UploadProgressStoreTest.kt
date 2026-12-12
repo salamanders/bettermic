@@ -9,6 +9,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
+import kotlin.concurrent.thread
 
 class UploadProgressStoreTest {
 
@@ -88,7 +89,7 @@ class UploadProgressStoreTest {
             501 to RemoteCheckResult.UNSUPPORTED
         )) {
             ServerSocket(0, 1, loopback).use { server ->
-                val thread = Thread {
+                val serverThread = thread(isDaemon = true) {
                     server.accept().use { sock ->
                         val reader = sock.getInputStream().bufferedReader()
                         val requestLine = reader.readLine()
@@ -100,9 +101,6 @@ class UploadProgressStoreTest {
                         val resp = "HTTP/1.1 $code Status\r\nContent-Length: 0\r\n\r\n"
                         sock.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
                     }
-                }.apply {
-                    isDaemon = true
-                    start()
                 }
                 val result = UploadProgressStore.checkRemoteFile(
                     dropboxUrl = "http://127.0.0.1:${server.localPort}",
@@ -113,7 +111,7 @@ class UploadProgressStoreTest {
                     expectedSha256 = "abc"
                 )
                 assertEquals(expected, result)
-                thread.join(1_000L)
+                serverThread.join(1_000L)
             }
         }
     }
