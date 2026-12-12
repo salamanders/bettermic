@@ -4,7 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
@@ -13,12 +12,11 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
-import android.os.BatteryManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
-import android.provider.Settings
+import android.util.Log
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
@@ -69,7 +67,7 @@ class MainActivity : Activity() {
     private var previewActive = false
 
     private var pendingStartAfterPermissions = false
-    private var chunkDurationMs = RecorderForegroundService.DEFAULT_CHUNK_DURATION_MS
+    private var chunkDurationMs = DEFAULT_CHUNK_DURATION_MS
 
     private val hideBlackoutControlsRunnable = Runnable {
         blackoutControls.visibility = View.GONE
@@ -133,6 +131,11 @@ class MainActivity : Activity() {
     override fun onPause() {
         stopPreview()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
     }
 
     override fun onRequestPermissionsResult(
@@ -203,15 +206,16 @@ class MainActivity : Activity() {
         }
 
         btnStartRecording.setOnClickListener {
-            val needed = mutableListOf<String>()
-            if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                needed.add(Manifest.permission.RECORD_AUDIO)
-            }
-            if (chkStageVideo.isChecked && !hasPermission(Manifest.permission.CAMERA)) {
-                needed.add(Manifest.permission.CAMERA)
-            }
-            if (!hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
-                needed.add(Manifest.permission.POST_NOTIFICATIONS)
+            val needed = buildList {
+                if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                    add(Manifest.permission.RECORD_AUDIO)
+                }
+                if (chkStageVideo.isChecked && !hasPermission(Manifest.permission.CAMERA)) {
+                    add(Manifest.permission.CAMERA)
+                }
+                if (!hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
+                    add(Manifest.permission.POST_NOTIFICATIONS)
+                }
             }
             if (needed.isNotEmpty()) {
                 pendingStartAfterPermissions = true
@@ -364,8 +368,17 @@ class MainActivity : Activity() {
                         previewCloseLatch?.countDown()
                         return
                     }
+                    val st = cameraPreview.surfaceTexture
+                    if (st == null) {
+                        Log.w(TAG, "Preview SurfaceTexture unavailable on camera open")
+                        previewActive = false
+                        runCatching { camera.close() }
+                        previewThread?.quitSafely()
+                        previewThread = null
+                        previewHandler = null
+                        return
+                    }
                     previewCamera = camera
-                    val st = cameraPreview.surfaceTexture ?: return
                     st.setDefaultBufferSize(1280, 720)
                     val surface = Surface(st)
                     previewSurface = surface
@@ -396,21 +409,30 @@ class MainActivity : Activity() {
                                                 )
                                             }.build()
                                     session.setRepeatingRequest(req, null, handler)
+                                }.onFailure {
+                                    Log.w(TAG, "Preview repeating request failed", it)
                                 }
                             }
 
-                            override fun onConfigureFailed(session: CameraCaptureSession) = Unit
+                            override fun onConfigureFailed(session: CameraCaptureSession) {
+                                Log.w(TAG, "Preview capture session configure failed")
+                            }
                         }
                     )
                     runCatching { camera.createCaptureSession(sessionConfig) }
+                        .onFailure { Log.w(TAG, "Failed to create preview session", it) }
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
+                    Log.w(TAG, "Preview camera disconnected")
+                    previewActive = false
                     camera.close()
                     previewCamera = null
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
+                    Log.w(TAG, "Preview camera error $error")
+                    previewActive = false
                     camera.close()
                     previewCamera = null
                 }
@@ -419,6 +441,12 @@ class MainActivity : Activity() {
                     previewCloseLatch?.countDown()
                 }
             }, handler)
+        }.onFailure {
+            Log.w(TAG, "Failed to open front preview camera", it)
+            previewActive = false
+            previewThread?.quitSafely()
+            previewThread = null
+            previewHandler = null
         }
     }
 
@@ -453,10 +481,8 @@ class MainActivity : Activity() {
         val pending =
             UploadJobService.listPendingSessionDirs(UploadJobService.sessionsDir(this)).size
         val batt = readBatteryPct()
-        val airplane =
-            Settings.Global.getInt(contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
         val modeTag =
-            getString(if (airplane) R.string.mode_airplane_on else R.string.mode_radios_on)
+            getString(if (isAirplaneModeOn()) R.string.mode_airplane_on else R.string.mode_radios_on)
         statusHeader.text =
             getString(R.string.status_header_format, phoneId, batt, modeTag, pending)
         uploadDetailText.text = if (lastUrl != null) {
@@ -466,22 +492,16 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun readBatteryPct(): Int {
-        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        return if (level >= 0 && scale > 0) (level * 100) / scale else -1
-    }
-
     private fun readChunkDurationOverride(intent: Intent?): Long {
         val raw = intent?.getLongExtra(RecorderForegroundService.EXTRA_CHUNK_DURATION_MS, 0L) ?: 0L
-        return if (raw > 0L) raw else RecorderForegroundService.DEFAULT_CHUNK_DURATION_MS
+        return if (raw > 0L) raw else DEFAULT_CHUNK_DURATION_MS
     }
 
     private fun hasPermission(permission: String): Boolean =
         checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
     companion object {
+        private const val TAG = "MainActivity"
         private const val REQ_PERMISSIONS = 1001
     }
 }

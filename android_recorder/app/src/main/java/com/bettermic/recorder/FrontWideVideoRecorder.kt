@@ -23,12 +23,12 @@ import android.util.Size
 import android.view.Surface
 import java.io.BufferedWriter
 import java.io.File
-import java.io.FileWriter
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
 /**
@@ -153,7 +153,8 @@ class FrontWideVideoRecorder(
         } catch (t: Throwable) {
             Log.w(
                 TAG,
-                "Front camera start error (attempt $attempt/$MAX_OPEN_ATTEMPTS): ${t.message}"
+                "Front camera start error (attempt $attempt/$MAX_OPEN_ATTEMPTS)",
+                t
             )
             if (running.get() && attempt < MAX_OPEN_ATTEMPTS) {
                 handler.postDelayed({ openWithRetry(attempt + 1) }, OPEN_RETRY_DELAY_MS)
@@ -169,7 +170,7 @@ class FrontWideVideoRecorder(
 
         val csvFile = File(sessionDir, "video_frames.csv")
 
-        framesCsvWriter = BufferedWriter(FileWriter(csvFile)).apply {
+        framesCsvWriter = csvFile.bufferedWriter().apply {
             write("frame_idx,sensor_timestamp_ns,exposure_ns,iso\n")
             flush()
         }
@@ -193,7 +194,7 @@ class FrontWideVideoRecorder(
 
         mediaCodec = codec
         inputSurface = surface
-        drainThread = Thread({ drainEncoderLoop() }, "BetterMicVideoMux").apply { start() }
+        drainThread = thread(name = "BetterMicVideoMux") { drainEncoderLoop() }
         return surface
     }
 
@@ -218,13 +219,36 @@ class FrontWideVideoRecorder(
                     runCatching {
                         val warmupReq = buildCaptureRequest(camera, surface, aeComp, lockAe = false)
                         session.setRepeatingRequest(warmupReq, null, handler)
+                    }.onFailure {
+                        Log.w(TAG, "AE warmup request failed", it)
                     }
 
                     handler.postDelayed({
                         if (!running.get()) return@postDelayed
                         runCatching { session.stopRepeating() }
+                            .onFailure { Log.w(TAG, "Failed to stop AE warmup repeating", it) }
                         Log.i(TAG, "AE warmup done; capturing at $TARGET_FPS fps")
-                        scheduleNextFrame(camera, session, surface, aeComp)
+                        val lockedReq = buildCaptureRequest(camera, surface, aeComp, lockAe = true)
+                        val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+                            override fun onCaptureCompleted(
+                                s: CameraCaptureSession,
+                                request: CaptureRequest,
+                                result: TotalCaptureResult
+                            ) {
+                                val idx = frameCounter.getAndIncrement()
+                                val sensorTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: -1L
+                                val exposureNs =
+                                    result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: -1L
+                                val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: -1
+                                runCatching {
+                                    framesCsvWriter?.write("$idx,$sensorTs,$exposureNs,$iso\n")
+                                    if (idx % 20 == 0) framesCsvWriter?.flush()
+                                }.onFailure {
+                                    Log.w(TAG, "Failed to write video_frames.csv", it)
+                                }
+                            }
+                        }
+                        scheduleNextFrame(session, lockedReq, captureCallback)
                     }, AE_WARMUP_MS)
                 }
 
@@ -238,41 +262,22 @@ class FrontWideVideoRecorder(
     }
 
     private fun scheduleNextFrame(
-        camera: CameraDevice,
         session: CameraCaptureSession,
-        surface: Surface,
-        aeComp: Int
+        request: CaptureRequest,
+        callback: CameraCaptureSession.CaptureCallback
     ) {
         val handler = cameraHandler ?: return
         if (!running.get()) return
 
         runCatching {
-            val req = buildCaptureRequest(camera, surface, aeComp, lockAe = true)
-            session.capture(
-                req,
-                object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureCompleted(
-                        s: CameraCaptureSession,
-                        request: CaptureRequest,
-                        result: TotalCaptureResult
-                    ) {
-                        val idx = frameCounter.getAndIncrement()
-                        val sensorTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: -1L
-                        val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: -1L
-                        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: -1
-                        runCatching {
-                            framesCsvWriter?.write("$idx,$sensorTs,$exposureNs,$iso\n")
-                            if (idx % 20 == 0) framesCsvWriter?.flush()
-                        }
-                    }
-                },
-                handler
-            )
+            session.capture(request, callback, handler)
+        }.onFailure {
+            Log.w(TAG, "Video frame capture failed", it)
         }
 
         if (running.get()) {
             handler.postDelayed({
-                scheduleNextFrame(camera, session, surface, aeComp)
+                scheduleNextFrame(session, request, callback)
             }, FRAME_INTERVAL_MS)
         }
     }
@@ -301,6 +306,10 @@ class FrontWideVideoRecorder(
     private fun drainEncoderLoop() {
         val codec = mediaCodec ?: return
         val bufInfo = MediaCodec.BufferInfo()
+        val normalizedInfo = MediaCodec.BufferInfo()
+        val syncFrameParams = Bundle().apply {
+            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+        }
         val chunkDurationUs = chunkDurationMs.coerceAtLeast(1_000L) * 1_000L
 
         var savedFormat: MediaFormat? = null
@@ -329,15 +338,21 @@ class FrontWideVideoRecorder(
             val m = muxer ?: return
             muxer = null
             if (muxerStarted && chunkFramesWritten > 0L) {
-                runCatching { m.stop() }
-                synchronized(recordedChunks) {
-                    recordedChunks.add(
-                        MediaChunkInfo(
-                            currentFileName,
-                            chunkStartFrame,
-                            chunkFramesWritten
+                val stoppedCleanly = runCatching { m.stop() }
+                    .onFailure { Log.w(TAG, "Failed to stop muxer for $currentFileName", it) }
+                    .isSuccess
+                if (stoppedCleanly) {
+                    synchronized(recordedChunks) {
+                        recordedChunks.add(
+                            MediaChunkInfo(
+                                currentFileName,
+                                chunkStartFrame,
+                                chunkFramesWritten
+                            )
                         )
-                    )
+                    }
+                } else {
+                    File(sessionDir, currentFileName).delete()
                 }
             } else {
                 File(sessionDir, currentFileName).delete()
@@ -384,10 +399,8 @@ class FrontWideVideoRecorder(
                                     syncFrameRequested = false
                                     Log.i(TAG, "Rotated video chunk -> $currentFileName")
                                 } else if (!syncFrameRequested) {
-                                    val params = Bundle().apply {
-                                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                                    }
-                                    runCatching { codec.setParameters(params) }
+                                    runCatching { codec.setParameters(syncFrameParams) }
+                                        .onFailure { Log.w(TAG, "Failed to request sync frame", it) }
                                     syncFrameRequested = true
                                 }
                             }
@@ -396,14 +409,12 @@ class FrontWideVideoRecorder(
                             }
                             encoded.position(bufInfo.offset)
                             encoded.limit(bufInfo.offset + bufInfo.size)
-                            val normalizedInfo = MediaCodec.BufferInfo().apply {
-                                set(
-                                    bufInfo.offset,
-                                    bufInfo.size,
-                                    (bufInfo.presentationTimeUs - chunkStartPtsUs).coerceAtLeast(0L),
-                                    bufInfo.flags
-                                )
-                            }
+                            normalizedInfo.set(
+                                bufInfo.offset,
+                                bufInfo.size,
+                                (bufInfo.presentationTimeUs - chunkStartPtsUs).coerceAtLeast(0L),
+                                bufInfo.flags
+                            )
                             val targetMuxer = muxer
                             if (targetMuxer != null) {
                                 targetMuxer.writeSampleData(
@@ -477,7 +488,6 @@ class FrontWideVideoRecorder(
     companion object {
         private const val TAG = "FrontWideVideoRec"
         const val TARGET_FPS = 4.0
-        const val DEFAULT_CHUNK_DURATION_MS = 30L * 60L * 1_000L
         private const val FRAME_INTERVAL_MS = 250L
         private const val AE_WARMUP_MS = 1_200L
         private const val VIDEO_BITRATE_BPS = 2_000_000

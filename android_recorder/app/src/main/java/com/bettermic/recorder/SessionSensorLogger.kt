@@ -8,11 +8,10 @@ import android.hardware.SensorManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.Log
 import java.io.BufferedWriter
 import java.io.File
-import java.io.FileWriter
 import java.util.Locale
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.atan2
@@ -33,13 +32,13 @@ class SessionSensorLogger(
 ) : SensorEventListener {
 
     class Result(
-        val gravityMps2: FloatArray?,
-        val magneticFieldUt: FloatArray?,
-        val topHeadingDeg: Double?,
-        val screenHeadingDeg: Double?,
-        val startLux: Float?,
-        val bumpCount: Int,
-        val maxTiltDeltaDeg: Double
+        val gravityMps2: FloatArray? = null,
+        val magneticFieldUt: FloatArray? = null,
+        val topHeadingDeg: Double? = null,
+        val screenHeadingDeg: Double? = null,
+        val startLux: Float? = null,
+        val bumpCount: Int = 0,
+        val maxTiltDeltaDeg: Double = 0.0
     )
 
     data class CompassHeadings(
@@ -83,10 +82,12 @@ class SessionSensorLogger(
             if (running) return
             running = true
             runCatching {
-                csvWriter = BufferedWriter(FileWriter(File(sessionDir, "sensors.csv"))).apply {
+                csvWriter = File(sessionDir, "sensors.csv").bufferedWriter().apply {
                     write("boottime_ns,wall_time_ms,event,lux,gx,gy,gz,tilt_delta_deg,jolt_mps2\n")
                     flush()
                 }
+            }.onFailure {
+                Log.w(TAG, "Failed to open sensors.csv", it)
             }
             val thread = HandlerThread("BetterMicSensors").apply { start() }
             val handler = Handler(thread.looper)
@@ -121,7 +122,7 @@ class SessionSensorLogger(
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        val nowMs = SystemClock.elapsedRealtime()
+        val eventMs = event.timestamp / 1_000_000L
         synchronized(lock) {
             if (!running) return
             when (event.sensor.type) {
@@ -129,10 +130,10 @@ class SessionSensorLogger(
                 Sensor.TYPE_ACCELEROMETER -> handleAccelerometer(
                     event.values,
                     event.timestamp,
-                    nowMs
+                    eventMs
                 )
 
-                Sensor.TYPE_LIGHT -> handleLight(event.values[0], event.timestamp, nowMs)
+                Sensor.TYPE_LIGHT -> handleLight(event.values[0], event.timestamp, eventMs)
             }
         }
     }
@@ -321,10 +322,13 @@ class SessionSensorLogger(
             if (eventName != "periodic") {
                 w.flush()
             }
+        }.onFailure {
+            Log.w(TAG, "Failed to write sensors.csv row ($eventName)", it)
         }
     }
 
     companion object {
+        private const val TAG = "SessionSensorLogger"
         private const val STARTUP_ACCEL_SAMPLES = 15 // ~3 s at 5 Hz
         private const val STARTUP_MAG_SAMPLES = 45 // ~3 s at 15 Hz
         private const val ACCEL_PERIOD_US = 200_000 // 5 Hz
@@ -345,7 +349,7 @@ class SessionSensorLogger(
             if (na < 1e-6 || nb < 1e-6) return 0.0
             val dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).toDouble()
             val cosTheta = (dot / (na * nb)).coerceIn(-1.0, 1.0)
-            return acos(cosTheta) * 180.0 / PI
+            return Math.toDegrees(acos(cosTheta))
         }
 
         fun computeCompassHeadings(gravity: FloatArray, mag: FloatArray): CompassHeadings {
@@ -373,9 +377,10 @@ class SessionSensorLogger(
             val ny = uz * ex - ux * ez
             val nz = ux * ey - uy * ex
 
-            val topHeading = if (abs(uy) < 0.9) normalizeDeg(atan2(ey, ny) * 180.0 / PI) else null
+            val topHeading =
+                if (abs(uy) < 0.9) normalizeDeg(Math.toDegrees(atan2(ey, ny))) else null
             val screenHeading =
-                if (abs(uz) < 0.9) normalizeDeg(atan2(ez, nz) * 180.0 / PI) else null
+                if (abs(uz) < 0.9) normalizeDeg(Math.toDegrees(atan2(ez, nz))) else null
             return CompassHeadings(topHeading, screenHeading)
         }
 
@@ -384,9 +389,6 @@ class SessionSensorLogger(
             return abs(currentLux - previousLux) >= maxOf(3.0f, previousLux * 0.25f)
         }
 
-        private fun normalizeDeg(deg: Double): Double {
-            val wrapped = deg % 360.0
-            return if (wrapped < 0.0) wrapped + 360.0 else wrapped
-        }
+        private fun normalizeDeg(deg: Double): Double = deg.mod(360.0)
     }
 }

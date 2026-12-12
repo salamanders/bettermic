@@ -6,25 +6,23 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.ServiceInfo
-import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
-import android.provider.Settings
+import android.util.Log
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * Keeps raw audio (and optional 4 fps front wide camera) recording alive with screen blacked out
- * and a PARTIAL_WAKE_LOCK held, using only stock Android 10+ framework APIs.
+ * and a PARTIAL_WAKE_LOCK held, using only stock framework APIs.
  */
 class RecorderForegroundService : Service() {
 
@@ -110,7 +108,7 @@ class RecorderForegroundService : Service() {
             }
 
         val phoneId = LanDropboxDiscovery.phoneId(this)
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val stamp = LocalDateTime.now().format(SESSION_STAMP_FMT)
         val sessionId = "${stamp}_$phoneId"
         val sessionDir = File(UploadJobService.sessionsDir(this), sessionId).apply { mkdirs() }
         File(sessionDir, UploadJobService.RECORDING_MARKER).writeText("active\n")
@@ -158,46 +156,32 @@ class RecorderForegroundService : Service() {
         sensorLogger = null
 
         if (sessionDir != null) {
-            val phoneId = LanDropboxDiscovery.phoneId(this)
             val meta = SessionMeta.buildMetaJson(
                 sessionId = sessionId,
-                phoneId = phoneId,
+                phoneId = LanDropboxDiscovery.phoneId(this),
                 deviceModel = Build.MODEL,
                 androidVersion = Build.VERSION.RELEASE.ifBlank { Build.VERSION.SDK_INT.toString() },
                 startWallTimeMs = startWallTimeMs,
                 stopWallTimeMs = stopWallTimeMs,
                 startBootTimeNs = startBootTimeNs,
-                audioSourceName = audioRes?.audioSourceName ?: "UNKNOWN",
-                sampleRate = audioRes?.sampleRate ?: RawAudioRecorder.SAMPLE_RATE,
-                channels = audioRes?.channels ?: 2,
-                bitsPerSample = audioRes?.bitsPerSample ?: 24,
-                totalAudioFrames = audioRes?.totalFrames ?: 0L,
-                micDescriptions = audioRes?.micDescriptions ?: emptyList(),
-                gravityXyz = sensorRes?.gravityMps2,
-                videoEnabled = videoEnabled,
-                videoWidth = videoRes?.width ?: 0,
-                videoHeight = videoRes?.height ?: 0,
-                videoTargetFps = videoRes?.targetFps ?: 0.0,
-                videoFrameCount = videoRes?.framesRecorded ?: 0,
                 startBatteryPct = startBatteryPct,
                 endBatteryPct = endBatteryPct,
                 airplaneModeOn = isAirplaneModeOn(),
-                audioChunks = audioRes?.chunks ?: emptyList(),
-                videoChunks = videoRes?.chunks ?: emptyList(),
-                magneticFieldUt = sensorRes?.magneticFieldUt,
-                topHeadingDeg = sensorRes?.topHeadingDeg,
-                screenHeadingDeg = sensorRes?.screenHeadingDeg,
-                startLux = sensorRes?.startLux,
-                bumpCount = sensorRes?.bumpCount ?: 0,
-                maxTiltDeltaDeg = sensorRes?.maxTiltDeltaDeg ?: 0.0
+                videoEnabled = videoEnabled,
+                audio = audioRes,
+                video = videoRes,
+                sensors = sensorRes
             )
             runCatching { File(sessionDir, "meta.json").writeText(meta.toString(2)) }
+                .onFailure { Log.w(TAG, "Failed to write meta.json", it) }
             File(sessionDir, UploadJobService.RECORDING_MARKER).delete()
         }
         activeSessionDir = null
 
         runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()
+        }.onFailure {
+            Log.w(TAG, "Failed to release wake lock", it)
         }
         wakeLock = null
 
@@ -247,24 +231,15 @@ class RecorderForegroundService : Service() {
             .build()
     }
 
-    private fun readBatteryPct(): Int {
-        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        return if (level >= 0 && scale > 0) (level * 100) / scale else -1
-    }
-
-    private fun isAirplaneModeOn(): Boolean =
-        Settings.Global.getInt(contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
-
     companion object {
+        private const val TAG = "RecorderFgService"
         const val ACTION_START = "com.bettermic.recorder.ACTION_START"
         const val ACTION_STOP = "com.bettermic.recorder.ACTION_STOP"
         const val EXTRA_RECORD_VIDEO = "record_video"
         const val EXTRA_CHUNK_DURATION_MS = "chunk_duration_ms"
-        const val DEFAULT_CHUNK_DURATION_MS = 30L * 60L * 1_000L
         private const val CHANNEL_ID = "bettermic_recording"
         private const val NOTIF_ID = 4041
+        private val SESSION_STAMP_FMT = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.US)
 
         @Volatile
         var currentState: RecordingState = RecordingState()

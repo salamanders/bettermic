@@ -29,34 +29,40 @@ class SessionMetaTest {
             startWallTimeMs = 1_000_000L,
             stopWallTimeMs = 1_060_000L,
             startBootTimeNs = 5_000_000_000L,
-            audioSourceName = "UNPROCESSED",
-            sampleRate = 48_000,
-            channels = 2,
-            bitsPerSample = 24,
-            totalAudioFrames = 2_880_000L,
-            micDescriptions = listOf("bottom", "top"),
-            gravityXyz = floatArrayOf(0.0f, 9.81f, 0.0f),
-            videoEnabled = true,
-            videoWidth = 1920,
-            videoHeight = 1080,
-            videoTargetFps = 4.0,
-            videoFrameCount = 240,
             startBatteryPct = 95,
             endBatteryPct = 92,
             airplaneModeOn = true,
-            audioChunks = listOf(
-                MediaChunkInfo("audio_000.wav", startFrame = 0L, frames = 1_440_000L),
-                MediaChunkInfo("audio_001.wav", startFrame = 1_440_000L, frames = 1_440_000L)
+            videoEnabled = true,
+            audio = RawAudioRecorder.Result(
+                audioSourceName = "UNPROCESSED",
+                sampleRate = 48_000,
+                channels = 2,
+                bitsPerSample = 24,
+                totalFrames = 2_880_000L,
+                micDescriptions = listOf("bottom", "top"),
+                chunks = listOf(
+                    MediaChunkInfo("audio_000.wav", startFrame = 0L, frames = 1_440_000L),
+                    MediaChunkInfo("audio_001.wav", startFrame = 1_440_000L, frames = 1_440_000L)
+                )
             ),
-            videoChunks = listOf(
-                MediaChunkInfo("video_000.mp4", startFrame = 0L, frames = 120L),
-                MediaChunkInfo("video_001.mp4", startFrame = 120L, frames = 120L)
+            video = FrontWideVideoRecorder.Result(
+                width = 1920,
+                height = 1080,
+                targetFps = 4.0,
+                framesRecorded = 240,
+                chunks = listOf(
+                    MediaChunkInfo("video_000.mp4", startFrame = 0L, frames = 120L),
+                    MediaChunkInfo("video_001.mp4", startFrame = 120L, frames = 120L)
+                )
             ),
-            magneticFieldUt = floatArrayOf(12.5f, -38.0f, -15.0f),
-            screenHeadingDeg = 142.5,
-            startLux = 18.0f,
-            bumpCount = 2,
-            maxTiltDeltaDeg = 6.4
+            sensors = SessionSensorLogger.Result(
+                gravityMps2 = floatArrayOf(0.0f, 9.81f, 0.0f),
+                magneticFieldUt = floatArrayOf(12.5f, -38.0f, -15.0f),
+                screenHeadingDeg = 142.5,
+                startLux = 18.0f,
+                bumpCount = 2,
+                maxTiltDeltaDeg = 6.4
+            )
         )
         assertEquals("Pixel 4", meta.getString("deviceModel"))
         assertEquals(60.0, meta.getDouble("durationSec"), 1e-6)

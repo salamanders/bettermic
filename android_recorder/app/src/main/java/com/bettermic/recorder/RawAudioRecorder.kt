@@ -14,19 +14,18 @@ import android.os.BatteryManager
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
-import java.io.BufferedWriter
 import java.io.File
-import java.io.FileWriter
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
 
 /**
- * Battery-friendly 48 kHz raw unprocessed stereo audio recorder tuned for Pixel 4.
+ * Battery-friendly 48 kHz raw unprocessed multi-channel audio recorder tuned for Pixel 4.
  *
  * Key design choices:
  * - AudioSource.UNPROCESSED bypasses Android AGC, noise suppression, and voice HPF.
- * - CHANNEL_IN_STEREO exposes both Top + Bottom edge mics (14.7 cm pair) when landscape-mounted.
- * - Captures ENCODING_PCM_FLOAT and writes 24-bit PCM WAV (compatible with Android 10-13 API 29+).
+ * - Prefers 3-channel (top, back, bottom) index mask, falling back to stereo or mono.
+ * - Captures ENCODING_PCM_FLOAT and writes 24-bit PCM WAV.
  * - Uses a large ~500 ms ring buffer (no low-latency flag) so the DSP wakes CPU only ~2-4x/sec.
  * - Patches WAV header + fsync every 10 seconds for battery-death crash safety.
  */
@@ -35,7 +34,7 @@ class RawAudioRecorder(
     private val sessionDir: File,
     private val chunkDurationMs: Long = DEFAULT_CHUNK_DURATION_MS
 ) {
-    class Result(
+    data class Result(
         val audioSourceName: String,
         val sampleRate: Int,
         val channels: Int,
@@ -64,7 +63,7 @@ class RawAudioRecorder(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         lastError = null
-        workerThread = Thread({ recordLoop() }, "BetterMicAudio").apply { start() }
+        workerThread = thread(name = "BetterMicAudio") { recordLoop() }
     }
 
     fun stopAndJoin(): Result? {
@@ -94,98 +93,105 @@ class RawAudioRecorder(
         val maxFramesPerChunk = (SAMPLE_RATE.toLong() * chunkDurationMs / 1_000L)
             .coerceAtLeast(SAMPLE_RATE.toLong() / 4L)
 
-        var writer: ChunkedWavWriter? = null
-        var tsWriter: BufferedWriter? = null
         try {
-            writer = ChunkedWavWriter(
+            ChunkedWavWriter(
                 sessionDir = sessionDir,
                 sampleRate = SAMPLE_RATE,
                 channels = channels,
                 bitsPerSample = bitsPerSample,
                 maxFramesPerChunk = maxFramesPerChunk
-            )
-            tsWriter = BufferedWriter(FileWriter(tsFile))
-            tsWriter.write("frame_position,boottime_ns,wall_time_ms,battery_pct,battery_temp_c\n")
-            tsWriter.flush()
-
-            val floatBuf = if (useFloat) FloatArray(readChunkSamples) else null
-            val shortBuf = if (!useFloat) ShortArray(readChunkSamples) else null
-            val audioTs = AudioTimestamp()
-
-            audioRecord.startRecording()
-            runCatching {
-                val active = audioRecord.activeMicrophones.joinToString("; ") { m ->
-                    val map = m.channelMapping.joinToString(",") { "${it.first}:${it.second}" }
-                    "id=${m.id} desc=${m.description} addr=${m.address} map=[$map]"
-                }
-                if (active.isNotEmpty()) Log.i(TAG, "Active microphones: $active")
-            }
-            var lastHeaderSyncMs = SystemClock.elapsedRealtime()
-            var lastTsLogMs = 0L
-
-            while (running.get()) {
-                val readCount = if (floatBuf != null) {
-                    audioRecord.read(floatBuf, 0, floatBuf.size, AudioRecord.READ_BLOCKING)
-                } else if (shortBuf != null) {
-                    audioRecord.read(shortBuf, 0, shortBuf.size, AudioRecord.READ_BLOCKING)
-                } else {
-                    0
-                }
-
-                if (readCount > 0) {
-                    if (floatBuf != null) {
-                        writer.writeFloats(floatBuf, readCount)
-                    } else if (shortBuf != null) {
-                        writer.writeShorts(shortBuf, readCount)
-                    }
-                    bytesWrittenAtomic.set(writer.totalBytesWritten)
-                } else if (readCount < 0) {
-                    Log.w(TAG, "AudioRecord.read returned $readCount")
-                    if (readCount == AudioRecord.ERROR_DEAD_OBJECT) break
-                }
-
-                val nowMs = SystemClock.elapsedRealtime()
-                if (nowMs - lastTsLogMs >= TIMESTAMP_LOG_INTERVAL_MS) {
-                    lastTsLogMs = nowMs
-                    val ok = audioRecord.getTimestamp(audioTs, AudioTimestamp.TIMEBASE_BOOTTIME)
-                    val (battPct, tempC) = readBatteryStats()
-                    val framePos =
-                        if (ok == AudioRecord.SUCCESS) audioTs.framePosition else writer.totalFramesWritten
-                    val bootNs =
-                        if (ok == AudioRecord.SUCCESS) audioTs.nanoTime else SystemClock.elapsedRealtimeNanos()
-                    tsWriter.write("$framePos,$bootNs,${System.currentTimeMillis()},$battPct,$tempC\n")
+            ).use { writer ->
+                tsFile.bufferedWriter().use { tsWriter ->
+                    tsWriter.write("frame_position,boottime_ns,wall_time_ms,battery_pct,battery_temp_c\n")
                     tsWriter.flush()
-                }
 
-                if (nowMs - lastHeaderSyncMs >= HEADER_SYNC_INTERVAL_MS) {
-                    lastHeaderSyncMs = nowMs
-                    writer.flushHeaderAndSync()
+                    val readAndWrite: () -> Int = if (useFloat) {
+                        val floatBuf = FloatArray(readChunkSamples)
+                        ({
+                            val n = audioRecord.read(
+                                floatBuf,
+                                0,
+                                floatBuf.size,
+                                AudioRecord.READ_BLOCKING
+                            )
+                            if (n > 0) writer.writeFloats(floatBuf, n)
+                            n
+                        })
+                    } else {
+                        val shortBuf = ShortArray(readChunkSamples)
+                        ({
+                            val n = audioRecord.read(
+                                shortBuf,
+                                0,
+                                shortBuf.size,
+                                AudioRecord.READ_BLOCKING
+                            )
+                            if (n > 0) writer.writeShorts(shortBuf, n)
+                            n
+                        })
+                    }
+                    val audioTs = AudioTimestamp()
+
+                    audioRecord.startRecording()
+                    runCatching {
+                        val active = audioRecord.activeMicrophones.joinToString("; ") { m ->
+                            val map = m.channelMapping.joinToString(",") { "${it.first}:${it.second}" }
+                            "id=${m.id} desc=${m.description} addr=${m.address} map=[$map]"
+                        }
+                        if (active.isNotEmpty()) Log.i(TAG, "Active microphones: $active")
+                    }.onFailure { Log.w(TAG, "Failed to query active microphones", it) }
+
+                    var lastHeaderSyncMs = SystemClock.elapsedRealtime()
+                    var lastTsLogMs = 0L
+
+                    while (running.get()) {
+                        val readCount = readAndWrite()
+                        if (readCount > 0) {
+                            bytesWrittenAtomic.set(writer.totalBytesWritten)
+                        } else if (readCount < 0) {
+                            Log.w(TAG, "AudioRecord.read returned $readCount")
+                            if (readCount == AudioRecord.ERROR_DEAD_OBJECT) break
+                        }
+
+                        val nowMs = SystemClock.elapsedRealtime()
+                        if (nowMs - lastTsLogMs >= TIMESTAMP_LOG_INTERVAL_MS) {
+                            lastTsLogMs = nowMs
+                            val ok =
+                                audioRecord.getTimestamp(audioTs, AudioTimestamp.TIMEBASE_BOOTTIME)
+                            val (battPct, tempC) = readBatteryStats()
+                            val framePos =
+                                if (ok == AudioRecord.SUCCESS) audioTs.framePosition else writer.totalFramesWritten
+                            val bootNs =
+                                if (ok == AudioRecord.SUCCESS) audioTs.nanoTime else SystemClock.elapsedRealtimeNanos()
+                            tsWriter.write("$framePos,$bootNs,${System.currentTimeMillis()},$battPct,$tempC\n")
+                            tsWriter.flush()
+                        }
+
+                        if (nowMs - lastHeaderSyncMs >= HEADER_SYNC_INTERVAL_MS) {
+                            lastHeaderSyncMs = nowMs
+                            writer.flushHeaderAndSync()
+                        }
+                    }
+
+                    runCatching { audioRecord.stop() }
+                    val totalFrames = writer.totalFramesWritten
+                    val chunks = writer.chunks()
+                    tsWriter.flush()
+
+                    result = Result(
+                        audioSourceName = sourceName,
+                        sampleRate = SAMPLE_RATE,
+                        channels = channels,
+                        bitsPerSample = bitsPerSample,
+                        totalFrames = totalFrames,
+                        micDescriptions = micDescriptions,
+                        chunks = chunks
+                    )
                 }
             }
-
-            runCatching { audioRecord.stop() }
-            val totalFrames = writer.totalFramesWritten
-            val chunks = writer.chunks()
-            writer.close()
-            writer = null
-            tsWriter.flush()
-            tsWriter.close()
-            tsWriter = null
-
-            result = Result(
-                audioSourceName = sourceName,
-                sampleRate = SAMPLE_RATE,
-                channels = channels,
-                bitsPerSample = bitsPerSample,
-                totalFrames = totalFrames,
-                micDescriptions = micDescriptions,
-                chunks = chunks
-            )
         } catch (t: Throwable) {
             Log.e(TAG, "Audio recording error", t)
             lastError = t.message ?: t.javaClass.simpleName
-            runCatching { writer?.close() }
-            runCatching { tsWriter?.close() }
         } finally {
             runCatching { audioRecord.release() }
         }
@@ -211,7 +217,10 @@ class RawAudioRecorder(
     private fun openBestAudioRecord(audioManager: AudioManager): RecordSetup? {
         val candidates = listOf(
             CaptureCandidate(
-                MediaRecorder.AudioSource.UNPROCESSED, "UNPROCESSED", 3, 0x7,
+                source = MediaRecorder.AudioSource.UNPROCESSED,
+                sourceName = "UNPROCESSED",
+                channels = 3,
+                mask = 0x7,
                 isIndexMask = true,
                 useFloat = true
             ),
@@ -319,15 +328,14 @@ class RawAudioRecorder(
         return null
     }
 
-    private fun describeBuiltInMics(audioManager: AudioManager): List<String> {
-        val out = mutableListOf<String>()
+    private fun describeBuiltInMics(audioManager: AudioManager): List<String> =
         runCatching {
-            for (mic in audioManager.microphones) {
-                out.add("id=${mic.id} desc=${mic.description} addr=${mic.address} loc=${mic.location} dir=${mic.directionality}")
+            audioManager.microphones.map { mic ->
+                "id=${mic.id} desc=${mic.description} addr=${mic.address} loc=${mic.location} dir=${mic.directionality}"
             }
-        }
-        return out
-    }
+        }.onFailure {
+            Log.w(TAG, "Failed to enumerate built-in microphones", it)
+        }.getOrDefault(emptyList())
 
     private fun readBatteryStats(): Pair<Int, Float> {
         val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -341,7 +349,6 @@ class RawAudioRecorder(
     companion object {
         private const val TAG = "RawAudioRecorder"
         const val SAMPLE_RATE = 48_000
-        const val DEFAULT_CHUNK_DURATION_MS = 30L * 60L * 1_000L
         private const val HEADER_SYNC_INTERVAL_MS = 10_000L
         private const val TIMESTAMP_LOG_INTERVAL_MS = 5_000L
     }
