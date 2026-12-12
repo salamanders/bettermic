@@ -678,9 +678,9 @@ wait_for_fastboot_state() {
 }
 
 wait_for_sideload_state() {
-  local s="$1" tries=0 st=""
+  local s="$1" max_tries="${2:-60}" tries=0 st=""
   echo "  [$s] Waiting for ADB sideload state..."
-  while [ "$tries" -lt 60 ]; do
+  while [ "$tries" -lt "$max_tries" ]; do
     st="$(adb -s "$s" get-state </dev/null 2>/dev/null || true)"
     if [ "$st" = "sideload" ]; then
       echo "  [$s] In sideload state."
@@ -690,6 +690,16 @@ wait_for_sideload_state() {
     tries=$((tries + 1))
   done
   return 1
+}
+
+wait_for_sideload_exit() {
+  local s="$1" tries=0 st=""
+  while [ "$tries" -lt 15 ]; do
+    st="$(adb -s "$s" get-state </dev/null 2>/dev/null || true)"
+    [ "$st" != "sideload" ] && return 0
+    sleep 1
+    tries=$((tries + 1))
+  done
 }
 
 wait_for_android_boot() {
@@ -715,13 +725,13 @@ wait_for_android_boot() {
 sideload_zip_safe() {
   local s="$1" zip_path="$2" label="$3"
   echo "  [$s] Sideloading $label ($(basename "$zip_path"))..."
-  echo "  [$s] Note: progress climbs quickly to 47% then pauses 1-3 minutes while writing/verifying A/B slot."
+  echo "  [$s] Note: progress climbs to ~47% while flashing/verifying A/B slot (takes 1-3 min)."
   set +e
   adb -s "$s" sideload "$zip_path" </dev/null
   local rc=$?
   set -e
   if [ "$rc" -ne 0 ]; then
-    echo "  [$s] NOTE: 'adb sideload' exited $rc (common on Lineage Recovery at 47% even on success)."
+    echo "  [$s] NOTE: 'adb sideload' exited $rc (normal on Lineage Recovery when switching slots)."
   fi
 }
 
@@ -1405,32 +1415,38 @@ while IFS='|' read -r s m o l g a <&3; do
       wake_and_alert "$s"
       [ "$DO_BACKUP" -eq 1 ] && backup_device "$s"
       adb -s "$s" reboot sideload </dev/null
-      if ! wait_for_sideload_state "$s"; then
-        printf "  [%s] Put phone in 'Apply update -> Apply from ADB' and press Enter: " "$s"
-        read -r _
-        if ! wait_for_sideload_state "$s"; then
+      if ! wait_for_sideload_state "$s" 60; then
+        echo "  [$s] Put phone in 'Apply update -> Apply from ADB' (auto-detecting, no Enter needed)..."
+        if ! wait_for_sideload_state "$s" 300; then
           record_result "$s" "$a" "FAILED" "Could not enter sideload state"
           ANY_FAILED=1
           continue
         fi
       fi
-      sideload_zip_safe "$s" "$ROM_ZIP" "LineageOS 24.0"
       echo ""
-      echo "  [$s] ACTION ON THIS PHONE (screen woken):"
-      echo "    1. Tap 'Yes' on 'Do you want to reboot to recovery to install additional packages?'"
+      echo "  [$s] ON PHONE (after LineageOS 24.0 finishes flashing):"
+      echo "    NOTE: 'adb sideload' stays at ~47% for 1-3 min AND stays paused even after"
+      echo "          flashing finishes until you tap the prompt on screen (not stuck!)."
+      echo "    1. When prompted 'Reboot to recovery to install additional packages?' -> tap 'Yes'."
       echo "       (Or 'Advanced' -> 'Reboot to Recovery' if not prompted.)"
-      echo "    2. Tap 'Apply update' -> 'Apply from ADB'."
-      printf "  [%s] Press Enter once in 'Apply from ADB' on the new slot: " "$s"
-      read -r _
-      if ! wait_for_sideload_state "$s"; then
+      echo "    2. After recovery reboots (~10s) -> tap 'Apply update' -> 'Apply from ADB'."
+      echo "       (Script auto-detects sideload and starts MindTheGapps — no Enter needed.)"
+      echo ""
+      sideload_zip_safe "$s" "$ROM_ZIP" "LineageOS 24.0"
+      wait_for_sideload_exit "$s"
+      echo "  [$s] Waiting for 'Apply update -> Apply from ADB' on the new slot (auto-detecting)..."
+      if ! wait_for_sideload_state "$s" 300; then
         record_result "$s" "$a" "FAILED" "Did not reach sideload on new slot"
         ANY_FAILED=1
         continue
       fi
-      echo "  [$s] REMINDER: Tap 'Yes' / 'Continue' on 'Signature verification failed' for MindTheGapps."
+      printf '\a'
+      echo "  [$s] ON PHONE: Tap 'Yes' on 'Signature verification failed' when it appears."
       sideload_zip_safe "$s" "$GAPPS_ZIP" "MindTheGapps 17.0.0-arm64"
+      printf '\a'
       echo ""
-      echo "  [$s] Tap back arrow (top-left) -> 'Reboot system now' (first boot takes 2-5 min)."
+      echo "  [$s] ON PHONE: Tap back arrow (top-left) -> 'Reboot system now'."
+      echo "       (First boot takes 2-5 min; script auto-continues once Android 17 boots.)"
       if wait_for_android_boot "$s" && post_boot_configure "$s"; then
         record_result "$s" "$a" "OK" "Upgraded, configured, and verified"
       else
@@ -1470,38 +1486,43 @@ while IFS='|' read -r s m o l g a <&3; do
       fi
       fastboot -s "$s" flash boot "$BOOT_IMG"
       echo ""
-      echo "  [$s] ACTION ON PHONE:"
+      echo "  [$s] ON PHONE (auto-detecting sideload, no Enter needed):"
       echo "    1. Highlight 'Recovery mode' (Volume keys) -> press Power."
       echo "    2. Tap 'Factory Reset' -> 'Format data / factory reset'."
       echo "    3. Return to main menu -> 'Apply update' -> 'Apply from ADB'."
-      printf "  [%s] Press Enter once in 'Apply from ADB': " "$s"
-      read -r _
-      if ! wait_for_sideload_state "$s"; then
+      if ! wait_for_sideload_state "$s" 300; then
         record_result "$s" "$a" "FAILED" "Did not enter sideload"
         ANY_FAILED=1
         continue
       fi
-      sideload_zip_safe "$s" "$ROM_ZIP" "LineageOS 24.0"
       if [ "$NO_GAPPS" -eq 0 ]; then
         echo ""
-        echo "  [$s] ACTION ON PHONE:"
-        echo "    1. Tap 'Yes' on 'Do you want to reboot to recovery to install additional packages?'"
+        echo "  [$s] ON PHONE (after LineageOS 24.0 finishes flashing):"
+        echo "    NOTE: 'adb sideload' stays at ~47% for 1-3 min AND stays paused even after"
+        echo "          flashing finishes until you tap the prompt on screen (not stuck!)."
+        echo "    1. Tap 'Yes' on 'Reboot to recovery to install additional packages?'."
         echo "       (Or 'Advanced' -> 'Reboot to Recovery'.)"
-        echo "    2. Tap 'Apply update' -> 'Apply from ADB'."
-        printf "  [%s] Press Enter once in 'Apply from ADB' on the new slot: " "$s"
-        read -r _
-        if ! wait_for_sideload_state "$s"; then
+        echo "    2. After recovery reboots (~10s) -> tap 'Apply update' -> 'Apply from ADB'."
+        echo "       (Script auto-detects sideload and starts MindTheGapps — no Enter needed.)"
+        echo ""
+      fi
+      sideload_zip_safe "$s" "$ROM_ZIP" "LineageOS 24.0"
+      if [ "$NO_GAPPS" -eq 0 ]; then
+        wait_for_sideload_exit "$s"
+        echo "  [$s] Waiting for 'Apply update -> Apply from ADB' on the new slot (auto-detecting)..."
+        if ! wait_for_sideload_state "$s" 300; then
           record_result "$s" "$a" "FAILED" "Did not reach sideload on new slot"
           ANY_FAILED=1
           continue
         fi
-        echo "  [$s] REMINDER: Tap 'Yes' / 'Continue' on 'Signature verification failed' for MindTheGapps."
+        printf '\a'
+        echo "  [$s] ON PHONE: Tap 'Yes' on 'Signature verification failed' when it appears."
         sideload_zip_safe "$s" "$GAPPS_ZIP" "MindTheGapps 17.0.0-arm64"
       fi
+      printf '\a'
       echo ""
-      echo "  [$s] Tap back arrow -> 'Reboot system now', complete Setup Wizard, and enable USB debugging."
-      printf "  [%s] Press Enter once USB debugging is authorized on %s: " "$s" "$s"
-      read -r _
+      echo "  [$s] ON PHONE: Tap back arrow -> 'Reboot system now', complete Setup Wizard, and enable USB debugging."
+      echo "       (Script auto-continues once USB debugging is authorized and Android 17 boots.)"
       if wait_for_android_boot "$s" && post_boot_configure "$s"; then
         record_result "$s" "$a" "OK" "Clean installed, configured, and verified"
       else

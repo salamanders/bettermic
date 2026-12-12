@@ -17,6 +17,15 @@ Plug in one or more Pixel 4s over USB and run:
 2. **Discover & upgrade/install OS (`flame` only):**
    * **Phase 1 — 100% Unattended ("walk away"):** Phones already on target `24.0` go straight to app/system setup; phones on older `24.0` builds (or non-GApps LineageOS phones with `--no-gapps`) update hands-free via `adb reboot sideload-auto-reboot`.
    * **Phase 2 — Guided (one phone at a time, screen woken + bell):** Major LineageOS upgrades with MindTheGapps prompt for the A/B slot reboot (`Yes`) + MindTheGapps signature confirmation (`Yes`); stock Android 13 / non-LineageOS phones (or `--clean-install`) guide fastboot + Format Data + sideload.
+
+### Guided Upgrade Tap Order (LineageOS → 24.0 + MindTheGapps)
+
+No terminal `Enter` presses are needed during Recovery — `provision_pixel4s.sh` prints instructions upfront and auto-detects each `sideload` state and boot:
+
+- **Why `adb sideload` pauses at `~47%`:** LineageOS Recovery keeps the USB sideload socket open even after the ROM finishes flashing until you tap **Yes** on *"Reboot to recovery to install additional packages?"* — the script is not stuck.
+1. Wait for ROM flash → tap **Yes** on *"Reboot to recovery?"* → wait ~10s → tap **Apply update → Apply from ADB** *(MindTheGapps 17 auto-starts)*.
+2. When *Signature verification failed* appears → tap **Yes**.
+3. When install completes → tap **← → Reboot system now** *(auto-configures & verifies once Android 17 boots)*.
 3. **Install apps, permissions & Doze whitelist:** Installs any `--apk <path>` flags, `apks/*.apk`, and auto-detected `../android_recorder/app/build/outputs/apk/{release/*.apk,debug/app-debug.apk}`, grants `RECORD_AUDIO`/`CAMERA`/`POST_NOTIFICATIONS`/`ACCESS_LOCAL_NETWORK`, and adds `com.bettermic.recorder` to the Doze whitelist.
 4. **Silence & debloat:** Disables all 25 vibration/haptic/UI sound/LED/heads-up/auto-rotate settings, mutes speaker streams 1..5 (`--keep-volumes` to skip), enables DND Total Silence (`--keep-dnd-off` to skip), blocks keyboard `VIBRATE` via AppOps, and disables background bloat for user 0 (`com.google.android.googlequicksearchbox` [removes `-1` screen], `okgoogle`/`xgoogle` hotword listeners, Digital Wellbeing, Android Auto, Feedback, Print Spooler/BIPS — `--keep-bloat` to keep).
 5. **Optimize battery & AMOLED:** Night mode + Pure black (`#000000`) overlay, 100% wallpaper dim + auto-generated `pure_black_1080x2280.png`, 60 Hz cap, 60s timeout, AOD/wake/Soli/scanning off, NFC off (`cmd nfc disable-nfc persist`), **Bluetooth OFF** (`--keep-bluetooth` to preserve), **Location OFF** (`--keep-location` to preserve), cellular modem off via Airplane mode when no SIM (Wi-Fi kept on), and 90% Charging Control.

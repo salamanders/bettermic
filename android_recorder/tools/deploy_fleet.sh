@@ -26,7 +26,10 @@ if [[ ! -f "$APK_PATH" ]]; then
   exit 1
 fi
 
-mapfile -t SERIALS < <(adb devices | awk 'NR>1 && $2=="device" {print $1}')
+SERIALS=()
+while IFS= read -r serial; do
+  [[ -n "$serial" ]] && SERIALS+=("$serial")
+done < <(adb devices | awk 'NR>1 && $2=="device" {print $1}')
 if [[ ${#SERIALS[@]} -eq 0 ]]; then
   echo "No ADB devices found. Enable USB Debugging on your Pixel 4 phones and connect them." >&2
   exit 1
