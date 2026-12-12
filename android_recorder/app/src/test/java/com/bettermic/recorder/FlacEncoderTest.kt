@@ -51,8 +51,8 @@ class FlacEncoderTest {
         )
 
         // If system `flac` binary is present, verify strict RFC compliance + bit-exact round-trip
-        val flacBin = File("/usr/bin/flac")
-        if (flacBin.exists()) {
+        val flacBin = findFlacBinary()
+        if (flacBin != null) {
             val testProc = ProcessBuilder(flacBin.absolutePath, "-t", flacFile.absolutePath)
                 .redirectErrorStream(true)
                 .start()
@@ -140,13 +140,27 @@ class FlacEncoderTest {
         val channelAssign = (flacBytes[45].toInt() ushr 4) and 0xF
         assertEquals(2, channelAssign)
 
-        val flacBin = File("/usr/bin/flac")
-        if (flacBin.exists()) {
+        val flacBin = findFlacBinary()
+        if (flacBin != null) {
             val testProc = ProcessBuilder(flacBin.absolutePath, "-t", flacFile.absolutePath)
                 .redirectErrorStream(true)
                 .start()
             val testOut = testProc.inputStream.bufferedReader().readText()
             assertEquals("flac -t failed:\n$testOut", 0, testProc.waitFor())
         }
+    }
+
+    private fun findFlacBinary(): File? {
+        val pathDirs = System.getenv("PATH")
+            ?.split(File.pathSeparatorChar)
+            ?.filter { it.isNotBlank() }
+            ?.map { File(it, "flac") }
+            .orEmpty()
+        val fallbacks = listOf(
+            File("/opt/homebrew/bin/flac"),
+            File("/usr/local/bin/flac"),
+            File("/usr/bin/flac")
+        )
+        return (pathDirs + fallbacks).firstOrNull { it.isFile && it.canExecute() }
     }
 }

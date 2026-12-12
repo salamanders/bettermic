@@ -1,5 +1,6 @@
 package com.bettermic.recorder
 
+import android.util.Log
 import java.io.Closeable
 import java.io.File
 import java.io.RandomAccessFile
@@ -27,6 +28,7 @@ class WavWriter(
     private val bytesPerSample: Int = bitsPerSample / 8
     private var dataBytesWritten: Long = 0L
     private var byteScratch = ByteArray(16_384)
+    private val headerBuf = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
     private var closed = false
 
     val totalFramesWritten: Long
@@ -124,43 +126,35 @@ class WavWriter(
         val byteRate = sampleRate * channels * bytesPerSample
         val blockAlign = (channels * bytesPerSample).toShort()
 
-        val header = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
-        header.put('R'.code.toByte())
-        header.put('I'.code.toByte())
-        header.put('F'.code.toByte())
-        header.put('F'.code.toByte())
-        header.putInt(riffChunkSize)
-        header.put('W'.code.toByte())
-        header.put('A'.code.toByte())
-        header.put('V'.code.toByte())
-        header.put('E'.code.toByte())
+        headerBuf.clear()
+        headerBuf.put(RIFF_BYTES)
+        headerBuf.putInt(riffChunkSize)
+        headerBuf.put(WAVE_BYTES)
 
         // fmt subchunk
-        header.put('f'.code.toByte())
-        header.put('m'.code.toByte())
-        header.put('t'.code.toByte())
-        header.put(' '.code.toByte())
-        header.putInt(16) // PCM fmt chunk size
-        header.putShort(1) // AudioFormat = 1 (Linear PCM)
-        header.putShort(channels.toShort())
-        header.putInt(sampleRate)
-        header.putInt(byteRate)
-        header.putShort(blockAlign)
-        header.putShort(bitsPerSample.toShort())
+        headerBuf.put(FMT_BYTES)
+        headerBuf.putInt(16) // PCM fmt chunk size
+        headerBuf.putShort(1) // AudioFormat = 1 (Linear PCM)
+        headerBuf.putShort(channels.toShort())
+        headerBuf.putInt(sampleRate)
+        headerBuf.putInt(byteRate)
+        headerBuf.putShort(blockAlign)
+        headerBuf.putShort(bitsPerSample.toShort())
 
         // data subchunk
-        header.put('d'.code.toByte())
-        header.put('a'.code.toByte())
-        header.put('t'.code.toByte())
-        header.put('a'.code.toByte())
-        header.putInt(clampedData.toInt())
+        headerBuf.put(DATA_BYTES)
+        headerBuf.putInt(clampedData.toInt())
 
         raf.seek(0L)
-        raf.write(header.array())
+        raf.write(headerBuf.array())
     }
 
     companion object {
         const val HEADER_SIZE = 44
+        private val RIFF_BYTES = "RIFF".toByteArray(Charsets.US_ASCII)
+        private val WAVE_BYTES = "WAVE".toByteArray(Charsets.US_ASCII)
+        private val FMT_BYTES = "fmt ".toByteArray(Charsets.US_ASCII)
+        private val DATA_BYTES = "data".toByteArray(Charsets.US_ASCII)
     }
 }
 
@@ -238,15 +232,19 @@ class ChunkedWavWriter(
 
     private fun rotateChunk() {
         val prev = activeWriter ?: return
+        val closingName = activeFileName
         val frames = prev.totalFramesWritten
         completedFrames += frames
         completedBytes += prev.totalBytesWritten
-        completedChunks.add(MediaChunkInfo(activeFileName, activeStartFrame, frames))
+        completedChunks.add(MediaChunkInfo(closingName, activeStartFrame, frames))
         activeStartFrame += frames
         chunkIndex++
         activeFileName = chunkFileName(chunkIndex)
         activeWriter = openChunk(activeFileName)
-        closerExecutor.execute { runCatching { prev.close() } }
+        closerExecutor.execute {
+            runCatching { prev.close() }
+                .onFailure { Log.w(TAG, "Failed to close rotated WAV chunk $closingName", it) }
+        }
     }
 
     private fun openChunk(fileName: String): WavWriter =
@@ -292,6 +290,7 @@ class ChunkedWavWriter(
     }
 
     companion object {
+        private const val TAG = "ChunkedWavWriter"
         const val DEFAULT_MAX_FRAMES_PER_CHUNK = 48_000L * 30L * 60L
     }
 }

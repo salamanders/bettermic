@@ -1,7 +1,6 @@
 package com.bettermic.recorder
 
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.RandomAccessFile
@@ -15,12 +14,30 @@ import kotlin.math.abs
  *
  * Uses fixed linear prediction (orders 0..4) + RICE2 (5-bit Rice parameter) with automatic
  * VERBATIM fallback for extreme impulse blocks, plus compliant MD5, CRC-8, and CRC-16 checksums.
- * Avoiding Android MediaCodec's FLAC encoder keeps compression deterministic across Android 10-13
- * Pixel 4 builds without native NDK bloat.
+ * Avoiding Android MediaCodec's FLAC encoder keeps compression deterministic across builds
+ * without native NDK bloat.
  */
 object FlacEncoder {
 
     private const val BLOCK_SIZE = 4096
+    private val FLAC_MAGIC = "fLaC".toByteArray(Charsets.US_ASCII)
+
+    private val CRC8_TABLE = IntArray(256) { i ->
+        var crc = i
+        repeat(8) {
+            crc = if ((crc and 0x80) != 0) ((crc shl 1) xor 0x07) and 0xFF else (crc shl 1) and 0xFF
+        }
+        crc
+    }
+
+    private val CRC16_TABLE = IntArray(256) { i ->
+        var crc = i shl 8
+        repeat(8) {
+            crc =
+                if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x8005) and 0xFFFF else (crc shl 1) and 0xFFFF
+        }
+        crc
+    }
 
     data class WavInfo(
         val sampleRate: Int,
@@ -108,26 +125,15 @@ object FlacEncoder {
         RandomAccessFile(flacFile, "rw").use { out ->
             out.setLength(0L)
             // Write fLaC magic + placeholder 34-byte STREAMINFO metadata block (last=1, type=0)
-            out.write(
-                byteArrayOf(
-                    'f'.code.toByte(),
-                    'L'.code.toByte(),
-                    'a'.code.toByte(),
-                    'C'.code.toByte()
-                )
-            )
+            out.write(FLAC_MAGIC)
             out.write(ByteArray(4 + 34))
 
             BufferedInputStream(FileInputStream(wavFile), 65_536).use { input ->
-                var skipped = 0L
-                while (skipped < info.dataOffset) {
-                    val s = input.skip(info.dataOffset - skipped)
-                    if (s <= 0) break
-                    skipped += s
-                }
+                input.skipNBytes(info.dataOffset)
 
                 val rawBuf = ByteArray(BLOCK_SIZE * frameStride)
                 val chSamples = Array(info.channels) { IntArray(BLOCK_SIZE) }
+                val scratch = FrameScratch(BLOCK_SIZE, info.channels)
                 var framesRemaining = totalSamples
                 var frameIndex = 0L
 
@@ -137,19 +143,15 @@ object FlacEncoder {
                     }
                     val n = minOf(BLOCK_SIZE.toLong(), framesRemaining).toInt()
                     val bytesToRead = n * frameStride
-                    var readTotal = 0
-                    while (readTotal < bytesToRead) {
-                        val r = input.read(rawBuf, readTotal, bytesToRead - readTotal)
-                        if (r <= 0) break
-                        readTotal += r
-                    }
+                    val readTotal = input.readNBytes(rawBuf, 0, bytesToRead)
                     val actualFrames = readTotal / frameStride
                     if (actualFrames <= 0) break
 
                     md5.update(rawBuf, 0, actualFrames * frameStride)
                     unpackPcm(rawBuf, actualFrames, info.channels, info.bitsPerSample, chSamples)
 
-                    val encodedFrame = encodeFrame(
+                    encodeFrame(
+                        scratch = scratch,
                         samples = chSamples,
                         blockSize = actualFrames,
                         sampleRate = info.sampleRate,
@@ -157,10 +159,11 @@ object FlacEncoder {
                         bitsPerSample = info.bitsPerSample,
                         frameNumber = frameIndex
                     )
-                    out.write(encodedFrame)
+                    scratch.bw.writeTo(out)
 
-                    if (encodedFrame.size < minFrameSize) minFrameSize = encodedFrame.size
-                    if (encodedFrame.size > maxFrameSize) maxFrameSize = encodedFrame.size
+                    val frameSize = scratch.bw.size
+                    if (frameSize < minFrameSize) minFrameSize = frameSize
+                    if (frameSize > maxFrameSize) maxFrameSize = frameSize
                     if (actualFrames < minBlockSize) minBlockSize = actualFrames
                     if (actualFrames > maxBlockSize) maxBlockSize = actualFrames
 
@@ -256,14 +259,16 @@ object FlacEncoder {
     }
 
     private fun encodeFrame(
+        scratch: FrameScratch,
         samples: Array<IntArray>,
         blockSize: Int,
         sampleRate: Int,
         channels: Int,
         bitsPerSample: Int,
         frameNumber: Long
-    ): ByteArray {
-        val bw = BitWriter(blockSize * channels * 4 + 64)
+    ) {
+        val bw = scratch.bw
+        bw.reset()
 
         // Sync code (14 bits: 0x3FFE) + reserved (1 bit: 0) + blocking strategy (1 bit: 0 = fixed)
         bw.writeBits(0x3FFE, 14)
@@ -296,8 +301,7 @@ object FlacEncoder {
         bw.writeBits(sampleRateCode, 4)
 
         // Channel assignment (4 bits): 0..7 = 1..8 independent channels (RFC 9639 Table 16)
-        val channelAssign = channels - 1
-        bw.writeBits(channelAssign, 4)
+        bw.writeBits(channels - 1, 4)
 
         // Sample size code (3 bits): 4 = 16-bit, 6 = 24-bit
         val bpsCode = when (bitsPerSample) {
@@ -319,29 +323,27 @@ object FlacEncoder {
         }
 
         // Frame header CRC-8
-        val headerBytes = bw.toByteArray()
-        bw.writeByte(crc8(headerBytes))
+        bw.writeByte(bw.crc8())
 
         // Encode each channel subframe
         for (c in 0..<channels) {
-            encodeSubframe(bw, samples[c], blockSize, bitsPerSample)
+            encodeSubframe(scratch, samples[c], blockSize, bitsPerSample)
         }
 
         // Pad to byte boundary and append CRC-16
         bw.alignToByte()
-        val frameBody = bw.toByteArray()
-        val crc = crc16(frameBody)
+        val crc = bw.crc16()
         bw.writeByte((crc ushr 8) and 0xFF)
         bw.writeByte(crc and 0xFF)
-        return bw.toByteArray()
     }
 
     private fun encodeSubframe(
-        bw: BitWriter,
+        scratch: FrameScratch,
         data: IntArray,
         n: Int,
         bps: Int
     ) {
+        val bw = scratch.bw
         // Check CONSTANT subframe (silence or flat DC)
         var isConstant = true
         val first = data[0]
@@ -363,31 +365,60 @@ object FlacEncoder {
         val maxOrder = minOf(4, n - 1)
         var bestOrder = 0
         var bestCost = Long.MAX_VALUE
-        val residuals = LongArray(n)
-        val bestResiduals = LongArray(n)
 
         for (order in 0..maxOrder) {
+            val residuals = scratch.residuals
             var cost = 0L
-            for (i in order..<n) {
-                val pred = fixedPredict(data, i, order)
-                val r = data[i].toLong() - pred
-                residuals[i] = r
-                cost += abs(r)
+            when (order) {
+                0 -> for (i in 0..<n) {
+                    val r = data[i]
+                    residuals[i] = r
+                    cost += abs(r.toLong())
+                }
+
+                1 -> for (i in 1..<n) {
+                    val r = data[i] - data[i - 1]
+                    residuals[i] = r
+                    cost += abs(r.toLong())
+                }
+
+                2 -> for (i in 2..<n) {
+                    val r = data[i] - 2 * data[i - 1] + data[i - 2]
+                    residuals[i] = r
+                    cost += abs(r.toLong())
+                }
+
+                3 -> for (i in 3..<n) {
+                    val r = data[i] - 3 * data[i - 1] + 3 * data[i - 2] - data[i - 3]
+                    residuals[i] = r
+                    cost += abs(r.toLong())
+                }
+
+                4 -> for (i in 4..<n) {
+                    val r = data[i] - 4 * data[i - 1] + 6 * data[i - 2] - 4 * data[i - 3] + data[i - 4]
+                    residuals[i] = r
+                    cost += abs(r.toLong())
+                }
             }
             if (cost < bestCost) {
                 bestCost = cost
                 bestOrder = order
-                residuals.copyInto(bestResiduals, 0, 0, n)
+                scratch.residuals = scratch.bestResiduals
+                scratch.bestResiduals = residuals
             }
         }
+
+        val bestResiduals = scratch.bestResiduals
+        val folded = scratch.folded
 
         // Compute optimal RICE2 parameter k (0..30) for partition order 0
         val residualCount = n - bestOrder
         var sumFolded = 0L
-        var maxFolded = 0L
+        var maxFolded = 0
         for (i in bestOrder..<n) {
             val f = foldSigned(bestResiduals[i])
-            sumFolded += f
+            folded[i] = f
+            sumFolded += f.toLong()
             if (f > maxFolded) maxFolded = f
         }
 
@@ -397,7 +428,7 @@ object FlacEncoder {
             k++
         }
         // Prevent gigantic unary codes on sudden loud impulses
-        while (k < 29 && (maxFolded ushr k) > 512L) {
+        while (k < 29 && (maxFolded ushr k) > 512) {
             k++
         }
 
@@ -405,12 +436,12 @@ object FlacEncoder {
         var fixedBits = 8L + bestOrder.toLong() * bps + 2 + 4 + 5
         var overflow = false
         for (i in bestOrder..<n) {
-            val q = foldSigned(bestResiduals[i]) ushr k
-            if (q > 4096L) {
+            val q = folded[i] ushr k
+            if (q > 4096) {
                 overflow = true
                 break
             }
-            fixedBits += q + 1L + k
+            fixedBits += q.toLong() + 1L + k
         }
         val verbatimBits = 8L + n.toLong() * bps
 
@@ -440,11 +471,11 @@ object FlacEncoder {
         bw.writeBits(0, 4)
         bw.writeBits(k, 5)
 
-        val mask = (1L shl k) - 1L
+        val mask = (1 shl k) - 1
         for (i in bestOrder..<n) {
-            val folded = foldSigned(bestResiduals[i])
-            val q = (folded ushr k).toInt()
-            val r = (folded and mask).toInt()
+            val f = folded[i]
+            val q = f ushr k
+            val r = f and mask
             bw.writeUnary(q)
             if (k > 0) {
                 bw.writeBits(r, k)
@@ -452,16 +483,8 @@ object FlacEncoder {
         }
     }
 
-    private fun fixedPredict(data: IntArray, i: Int, order: Int): Long = when (order) {
-        0 -> 0L
-        1 -> data[i - 1].toLong()
-        2 -> 2L * data[i - 1] - data[i - 2]
-        3 -> 3L * data[i - 1] - 3L * data[i - 2] + data[i - 3]
-        4 -> 4L * data[i - 1] - 6L * data[i - 2] + 4L * data[i - 3] - data[i - 4]
-        else -> 0L
-    }
-
-    private fun foldSigned(v: Long): Long = if (v >= 0L) v shl 1 else (-v shl 1) - 1L
+    // For 24-bit PCM, max order-4 residual is 16 * 2^23 = 2^27; folded max is 2^28 < Int.MAX_VALUE.
+    private fun foldSigned(v: Int): Int = if (v >= 0) v shl 1 else (-v shl 1) - 1
 
     private fun writeUtf8Long(bw: BitWriter, value: Long) {
         when {
@@ -494,34 +517,42 @@ object FlacEncoder {
         }
     }
 
-    private fun crc8(bytes: ByteArray): Int {
+    private fun crc8(bytes: ByteArray, length: Int): Int {
         var crc = 0
-        for (b in bytes) {
-            crc = crc xor (b.toInt() and 0xFF)
-            repeat(8) {
-                crc =
-                    if ((crc and 0x80) != 0) ((crc shl 1) xor 0x07) and 0xFF else (crc shl 1) and 0xFF
-            }
+        for (i in 0..<length) {
+            crc = CRC8_TABLE[(crc xor (bytes[i].toInt() and 0xFF)) and 0xFF]
         }
         return crc
     }
 
-    private fun crc16(bytes: ByteArray): Int {
+    private fun crc16(bytes: ByteArray, length: Int): Int {
         var crc = 0
-        for (b in bytes) {
-            crc = crc xor ((b.toInt() and 0xFF) shl 8)
-            repeat(8) {
-                crc =
-                    if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x8005) and 0xFFFF else (crc shl 1) and 0xFFFF
-            }
+        for (i in 0..<length) {
+            val idx = ((crc ushr 8) xor (bytes[i].toInt() and 0xFF)) and 0xFF
+            crc = ((crc shl 8) xor CRC16_TABLE[idx]) and 0xFFFF
         }
         return crc
+    }
+
+    private class FrameScratch(blockSize: Int, channels: Int) {
+        val bw = BitWriter(blockSize * channels * 4 + 64)
+        var residuals = IntArray(blockSize)
+        var bestResiduals = IntArray(blockSize)
+        val folded = IntArray(blockSize)
     }
 
     private class BitWriter(initialCapacity: Int) {
-        private val out = ByteArrayOutputStream(initialCapacity)
+        private var buf = ByteArray(initialCapacity)
+        var size = 0
+            private set
         private var bitBuf = 0L
         private var bitCount = 0
+
+        fun reset() {
+            size = 0
+            bitBuf = 0L
+            bitCount = 0
+        }
 
         fun writeBits(value: Int, count: Int) {
             if (count <= 0) return
@@ -537,7 +568,7 @@ object FlacEncoder {
 
         fun writeByte(b: Int) {
             if (bitCount == 0) {
-                out.write(b and 0xFF)
+                appendByte(b and 0xFF)
             } else {
                 writeBits(b and 0xFF, 8)
             }
@@ -562,14 +593,29 @@ object FlacEncoder {
             }
         }
 
+        fun crc8(): Int = crc8(buf, size)
+
+        fun crc16(): Int = crc16(buf, size)
+
+        fun writeTo(out: RandomAccessFile) {
+            out.write(buf, 0, size)
+        }
+
+        fun toByteArray(): ByteArray = buf.copyOf(size)
+
+        private fun appendByte(b: Int) {
+            if (size == buf.size) {
+                buf = buf.copyOf(buf.size * 2)
+            }
+            buf[size++] = b.toByte()
+        }
+
         private fun flushFullBytes() {
             while (bitCount >= 8) {
                 bitCount -= 8
-                out.write(((bitBuf ushr bitCount) and 0xFFL).toInt())
+                appendByte(((bitBuf ushr bitCount) and 0xFFL).toInt())
             }
             bitBuf = if (bitCount == 0) 0L else bitBuf and ((1L shl bitCount) - 1L)
         }
-
-        fun toByteArray(): ByteArray = out.toByteArray()
     }
 }
