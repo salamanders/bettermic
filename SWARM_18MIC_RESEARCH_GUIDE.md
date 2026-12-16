@@ -19,6 +19,7 @@
 8. **Autonomous Living-Room Acoustic Compiler on GTX 1080 Ti** (overnight LLM coding agent evolving solvers + custom Pascal FP32 CUDA C++ kernels against unhackable physical ground truth).
 9. **Zero-Training Physics-Locked Diffusion (`Uni-ArrayDPS` / `MNMF-DPS`) & Cast-Locked Generative Studio Polish** (voice prints inside separation + Flow Matching / Schrödinger Bridge restoration + Best-of-N 18-mic physical verification).
 10. **Low-Cost Physical Multipliers** (spread placement, dedicated Noise Shield phone, artificial outer-ear pinna baffles, seismic floor footstep canceller, adult/pet-free 19–22 kHz active sonar).
+11. **Unified Acoustic-Spatial Latent Architecture ([WorldLatent](https://worldlatent.github.io)-Inspired)** (single fused time-frequency latent bottleneck avoiding quadratic attention blowup, any-to-full random sensor/modality masking, perpendicular voice-content vs. room-geometry linear subspace decomposition, Plücker ray pose encoding, plus GTX 1080 Ti–sized 3D geometry baselines [VGGT](https://github.com/facebookresearch/vggt), [MASt3R](https://github.com/naver/mast3r), and [DUSt3R](https://github.com/naver/dust3r)).
 
 ### Explicitly Out of Scope Right Now (Do NOT Build)
 * **Play-script / dialogue text guidance** — deferred.
@@ -160,7 +161,7 @@ Run in staged order. Do not jump to generative polish (`T9`) before `Gate 0`, `T
 ### `T2` — Acoustic VLBI Clock-Spline Solver & 6-Camera 3D Self-Calibration
 * **Hypothesis:** Solving continuous per-phone clock splines $\tau_i(t)$ jointly from wand timecodes, natural room transients (claps, plosives, footsteps), and triplet closure consistency ($\tau_{AB}+\tau_{BC}+\tau_{CA}=0$) locks all 6 independent phone crystals to sub-50 µs without cables.
 * **Laptop Task:** Ensure all 6 phones capture `sensors.csv` (gravity + compass) and enable 4 fps front video on at least 2–4 wide-view phones.
-* **Desktop Task:** Implement GPU-accelerated VLBI fringe-fitting (generalized cross-correlation + cubic B-spline drift solver + RANSAC outlier rejection) and multi-view visual/acoustic bundle adjustment for all 18 capsule 3D coordinates.
+* **Desktop Task:** Implement GPU-accelerated VLBI fringe-fitting (generalized cross-correlation + cubic B-spline drift solver + RANSAC outlier rejection) and multi-view visual/acoustic bundle adjustment for all 18 capsule 3D coordinates. For zero-tape-measure 6-camera room point clouds and camera poses on the GTX 1080 Ti, evaluate the open feed-forward 3D baselines benchmarked by WorldLatent: [VGGT](https://github.com/facebookresearch/vggt), [MASt3R](https://github.com/naver/mast3r), or [DUSt3R](https://github.com/naver/dust3r).
 * **Pass Gate:** Residual cross-phone timing jitter <30 µs across a 10-minute session (sufficient for coherent wave-phase processing up to ~1.5 kHz).
 
 ### `T3` — Reverse Holography & Optimal 6-Phone Placement Solver
@@ -220,6 +221,18 @@ Run in staged order. Do not jump to generative polish (`T9`) before `Gate 0`, `T
   5. **Near-Ultrasound 19–22 kHz Active Sonar (Living Room Only — No Pets/Kids):** Emit silent 19–22 kHz FMCW sonar chirps to track speaker movement in pitch darkness with millimeter range resolution. *(Strictly forbidden in school theaters or around pets/children.)*
 * **Pass Gate:** Keep only physical hacks that show a measured >=2 dB improvement on `LOPO-SDR`, `Remix-SIR`, or footstep/interference rejection.
 
+### `T11` — Unified Acoustic-Spatial Latent Model (`WorldLatent`-Inspired)
+* **Inspiration & References:** [WorldLatent Project Page (`worldlatent.github.io`)](https://worldlatent.github.io) | [WorldLatent Paper (`arXiv:2611.31209`)](https://arxiv.org/abs/2611.31209) | GTX 1080 Ti–sized 3D geometry baselines: [VGGT](https://github.com/facebookresearch/vggt), [MASt3R](https://github.com/naver/mast3r), [DUSt3R](https://github.com/naver/dust3r). *(Note: Do **not** try to run WorldLatent-14B itself — it is visual-only and too large for 11 GB VRAM; steal its four core architectural ideas below for our lightweight 18-mic solver.)*
+* **Hypothesis:** Applying WorldLatent's four architectural tricks to a compact per-room 18-mic acoustic-spatial network on the GTX 1080 Ti unifies localization, fault tolerance, dereverberation, and Leave-One-Phone-Out close-mic synthesis in a single training loop with minimal VRAM overhead:
+  1. **Channel-Fused Shared Bottleneck (Zero Token-Count Blowup):** Instead of concatenating 18 audio streams + spatial covariance + 3D room/camera geometry as separate long token sequences (which causes quadratic attention blowup on 11 GB VRAM), project all modalities through lightweight per-modality encoders and fuse them into **one compact shared time-frequency latent grid** (same token count as 1 audio stream, wider channel depth).
+  2. **Any-to-Full Random Modality & Phone Masking:** During training on `LR4M` captures, randomly replace subsets of inputs with learnable mask tokens — hiding the close-mic reference phone (`close_reference_target`), hiding 1–2 distant phones, hiding 3D camera coordinates, or hiding the dry speech target — while always training the model to reconstruct the full joint state. One model then handles missing/blocked phones, audio-only localization, and Leave-One-Phone-Out "Zoom and Enhance" simultaneously.
+  3. **Perpendicular Content vs. Room-Geometry Linear Subspaces ($z = \Pi_{\text{voice}} z + \Pi_{\text{room}} z$):** Explicitly split the shared latent into two orthogonal linear halves: a **voice-content/timbre subspace** (what is said and who speaks) and a perpendicular **room-geometry/position/echo subspace** (where they stand and how the room bounces sound). Acoustic "Zoom and Enhance" then becomes latent re-rendering: hold the voice subspace fixed while zeroing out or swapping the room subspace from 5 m reverberant distance to 20 cm dry studio proximity.
+  4. **Continuous Plücker Ray Pose Encoding:** Encode every microphone capsule pose, phone-pair axis, and 3D camera viewing ray as dense Plücker coordinates $(\mathbf{d}, \mathbf{o} \times \mathbf{d})$ rather than raw Euler angles to eliminate angle-wraparound discontinuities in `T5` neural acoustic fields and `T11` unified latents.
+* **Desktop Task:**
+  * Prototype a compact FP32 `AcousticLatentVAE` + masked latent denoiser/predictor (`2M–10M` params, fitting comfortably in 11 GB VRAM on GTX 1080 Ti) trained on `T1` wand RIRs + `LR4M` real-air linear remixes.
+  * Benchmark (a) fused bottleneck VRAM/speed vs. stacked tokens, (b) graceful degradation with 1–2 phones randomly dropped at test time, and (c) orthogonality / invariance of the voice subspace when re-rendering across different room positions.
+* **Pass Gate:** Beats separate stacked-pipeline baselines on `LOPO-SDR` and `Remix-SISDR` while staying within 1 dB when 1 entire phone (3 mics) is dropped at test time, and achieves clean latent voice-vs-room separation without voice distortion.
+
 ---
 
 ## 6. Hard Hardware & Physics Guardrails
@@ -249,3 +262,4 @@ Commit updates to this table as each stage runs so all machines stay synchronize
 | `T8` | Overnight LLM + Pascal FP32 CUDA Compiler | `TODO` | — | — | CUDA speedup (×), overnight `LOPO-SDR` lift | Pending |
 | `T9` | `Uni-ArrayDPS` + Voice-Locked Flow Polish | `TODO` | — | Include 15 s close-mic voice print | Blind A/B, `Chaos-WER`, `Phys-Res-dB` | Pending |
 | `T10` | Physical Multipliers (Spread, Shield, Pinna, Seismic, Sonar) | `TODO` | — | A/B capture per hack | Per-hack SNR / SIR / footstep drop (dB) | Pending |
+| `T11` | Unified Acoustic-Spatial Latent ([WorldLatent](https://worldlatent.github.io)-Inspired) | `TODO` | — | — | Fused VRAM/speed, 1-phone-drop `LOPO-SDR`, subspace invariance | Pending |
