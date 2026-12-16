@@ -33,24 +33,25 @@
 
 | Machine / Hardware | Specs & Constraints | Owned Responsibilities |
 | :--- | :--- | :--- |
-| **6× Pixel 4 Phones (`flame`)** | LineageOS 24.0 (`android_recorder/`): **18 raw mics total** (`48 kHz`, 24-bit `UNPROCESSED`, 3 ch/phone: `Bottom` + `Back` camera-bump ~14 cm apart matched flat + `Top` pinhole ~9–10 dB quieter); **6 front wide fixed-focus 90° cameras** (`1920×1080 @ 4.0 fps`, `-2.0 EV` lock, per-frame `CLOCK_BOOTTIME` `SENSOR_TIMESTAMP` in `video_frames.csv`); **stereo speakers** (clean above ~250 Hz); **gravity/compass/lux/bump IMU** (`sensors.csv`, `meta.json`). | Capture zero-gap 30-min chunks (`audio_000.wav`/`flac`, `video_000.mp4`, `timestamps.csv`, `video_frames.csv`, `sensors.csv`, `meta.json`). One optional 7th phone (or 6th phone pre-placement) acts as the **Calibration Wand**. |
-| **Laptops (Android Control)** | ADB/USB fleet control, Android SDK/Gradle builds, LAN dropbox server (`android_recorder/tools/dropbox_server.py` on port `47821`). | Keep `android_recorder/` strictly **zero-runtime-dependency** (no AndroidX, Compose, WorkManager, GApps). Provision phones (`pixel4_lineageos_24/provision_pixel4s.sh`), deploy APKs (`android_recorder/tools/deploy_fleet.sh`), build/play Calibration Wand audio+OLED beacon, label phone roles in `session_manifest.json`, receive verified uploads, and push raw session bundles to the Desktop GPU over LAN. |
-| **Desktop (GPU Compute)** | **NVIDIA GTX 1080 Ti** (Pascal GP102, **11 GB VRAM**, **3,584 FP32 cores**, **484 GB/s memory bandwidth**, CUDA compute capability `6.1`, **0 Tensor Cores**). | **Use FP32 everywhere** (FP16/BF16 is slow on Pascal; avoid modern PyTorch wheels that dropped `sm_61` — use Pascal-compatible CUDA 12.x + custom **FP32 CUDA C++ kernels**, CuPy, or `sm_61`-compiled PyTorch). Run VLBI sync, 3D reconstruction, room twins, autonomous LLM code evolution, `Uni-ArrayDPS`, generative restoration, and write benchmark reports + adaptive wand probes back for the laptops. |
+| **6× Pixel 4 Phones (`flame`)** | LineageOS 24.0 (`android_recorder/`): **18 raw mics total** (`48 kHz`, 24-bit `UNPROCESSED`, 3 ch/phone: `Bottom` + `Back` camera-bump ~14 cm apart matched flat + `Top` pinhole ~9–10 dB quieter); **6 front wide fixed-focus 90° cameras** (`1920×1080 @ 4.0 fps`, `-2.0 EV` lock, per-frame `CLOCK_BOOTTIME` `SENSOR_TIMESTAMP` in `video_frames.csv`); **stereo speakers** (clean above ~250 Hz); **gravity/compass/lux/bump IMU** (`sensors.csv`, `meta.json`). | Capture zero-gap 30-min chunks (`audio_000.wav`/`flac`, `video_000.mp4`, `timestamps.csv`, `video_frames.csv`, `sensors.csv`, `meta.json`) over Wireless ADB port `5555` (home lab) or Airplane Mode (theater). One optional 7th phone (or 6th phone pre-placement) acts as the **Calibration Wand**. |
+| **Raspberry Pi + USB Webcams** | Raspberry Pi 4B (`aarch64`, Debian 13) + existing USB webcams (e.g., 2× Logitech C925e `32 kHz` stereo + `640×360 MJPG @ 10 fps` / `160×90 YUYV @ 5 fps`). Existing C++/Python capture stack (`record_session.cpp`, `devices.py`, `preflight.py`, `pack_session.py`) already on `main`. | Run `git pull && make`, respond to SSH capture triggers from the Ubuntu desktop (`./record_session`), and sync raw webcam audio/video sessions into the desktop's shared session folder over LAN (`rsync`/`scp`). |
+| **Ubuntu Desktop Tower (Primary Home Hub + GPU)** | **NVIDIA GTX 1080 Ti** (Pascal GP102, **11 GB VRAM**, **3,584 FP32 cores**, **484 GB/s memory bandwidth**, CUDA compute capability `6.1`, **0 Tensor Cores**), sitting directly on home LAN (no corporate VPN/firewall blocks). | **Primary autonomous controller & compute engine:** Connect to all 6 scattered Pixel 4s over Wireless ADB (`connect_fleet.sh`, port `5555`), build & push fresh APKs (`deploy_fleet.sh --connect`), host `dropbox_server.py` on port `47821`, trigger the Raspberry Pi over SSH, merge all captures, and run **FP32** GPU pipelines (VLBI sync, 3D reconstruction, room twins, custom `sm_61` CUDA C++ kernels, overnight LLM evolution, `Uni-ArrayDPS`, generative restoration). |
+| **Corp Laptop (Optional Dev / USB Provisioning)** | ADB/USB provisioning (`pixel4_lineageos_24/provision_pixel4s.sh`), Antigravity CLI, Android SDK/Gradle builds. May sit behind corporate VPN/firewall blocking inbound LAN traffic. | Initial USB OS flashing/provisioning, code edits, or driving the Ubuntu Desktop over SSH when corporate VPN restricts direct LAN traffic. Keep `android_recorder/` strictly **zero-runtime-dependency** (no AndroidX, Compose, WorkManager, GApps). |
 
 ---
 
-## 3. Laptop ↔ Desktop Coordination Contract
+## 3. Multi-Machine Coordination Contract (Desktop ↔ Phones ↔ RPi ↔ Laptop)
 
 ### 3.1 What Goes in Git vs. LAN Transfer
 * **Committed to Git (`main` or feature branches):** Code, custom CUDA kernels, Calibration Wand generator/app, experiment configs, this guide, and lightweight JSON/Markdown result summaries under `experiments/results/<session_id>/`.
-* **NEVER committed to Git (gitignored under `uploads/` and `recordings/`):** Raw WAV/FLAC/MP4 recordings, model weights, or private living-room video. Transfer raw sessions over local LAN (`rsync`, SMB, or `dropbox_server.py` running directly on the Desktop GPU or synced from a Laptop).
+* **NEVER committed to Git (gitignored under `uploads/` and `recordings/`):** Raw WAV/FLAC/MP4 recordings, model weights, local `fleet_hosts.txt` IP lists, or private living-room video. Transfer raw sessions over local LAN (`dropbox_server.py`, `rsync`, or `scp`).
 
-### 3.2 Standardized Multi-Phone Session Bundle Layout
-Every multi-phone test capture must use a single session folder name `YYYYMMDD_HHMMSS_<test_id>` containing:
+### 3.2 Standardized Multi-Device Session Bundle Layout
+Every multi-device test capture must use a single shared session folder name `YYYYMMDD_HHMMSS_<test_id>` containing:
 
 ```text
 recordings/YYYYMMDD_HHMMSS_<test_id>/
-  session_manifest.json          # Written by Laptop operator/agent before transfer
+  session_manifest.json          # Phone roles, RPi camera roles, room dims, segment timestamps
   wand_probe/                    # Optional: exact digital WAV + OLED frame schedule played by Wand
     probe_signal.wav             # Exact 48 kHz dry waveform emitted by Calibration Wand
     oled_schedule.csv            # frame_idx, sample_offset, rgb_code, binary_id
@@ -64,6 +65,9 @@ recordings/YYYYMMDD_HHMMSS_<test_id>/
       video_frames.csv           # Per-frame SENSOR_TIMESTAMP (CLOCK_BOOTTIME ns)
       sensors.csv                # Orientation, lux, bump/tilt logs
     <phone_id_2>/ ...
+  rpi_webcams/                   # Optional: pulled from Raspberry Pi record_session output
+    meta.json                    # RPi session metadata + camera map
+    cam1.wav, cam2.wav ...       # 32 kHz stereo webcam audio + video + timestamp CSVs
 ```
 
 ### 3.3 Required `session_manifest.json` Schema
@@ -263,3 +267,40 @@ Commit updates to this table as each stage runs so all machines stay synchronize
 | `T9` | `Uni-ArrayDPS` + Voice-Locked Flow Polish | `TODO` | — | Include 15 s close-mic voice print | Blind A/B, `Chaos-WER`, `Phys-Res-dB` | Pending |
 | `T10` | Physical Multipliers (Spread, Shield, Pinna, Seismic, Sonar) | `TODO` | — | A/B capture per hack | Per-hack SNR / SIR / footstep drop (dB) | Pending |
 | `T11` | Unified Acoustic-Spatial Latent ([WorldLatent](https://worldlatent.github.io)-Inspired) | `TODO` | — | — | Fused VRAM/speed, 1-phone-drop `LOPO-SDR`, subspace invariance | Pending |
+
+---
+
+## 8. Home Lab Bring-Up & Open Infrastructure Gaps (`G1`–`G6`)
+
+This checklist coordinates tonight's transition from "phones tethered to corp laptop via USB" to **autonomous home-LAN iteration** (Ubuntu Desktop Tower + GTX 1080 Ti controlling all 6 scattered Pixel 4s over Wi-Fi ADB port `5555` + Raspberry Pi USB webcams over SSH).
+
+### 8.1 Quick Bring-Up Order (Ubuntu Desktop + RPi + 6× Pixel 4)
+1. **Router:** Assign static DHCP leases for all 6 Pixel 4 phones and the Raspberry Pi so IPs never shuffle.
+2. **Raspberry Pi (USB webcams):** Plug in the old USB webcams, pull & build the existing capture stack, and confirm hardware auto-detection:
+   ```bash
+   git pull && make
+   python3 devices.py
+   python3 preflight.py --exposure 80 --cam-gain 32 --mic-vol 9
+   ```
+   Verify passwordless SSH from the Ubuntu Desktop to the Raspberry Pi (`ssh pi@<rpi_ip> true`).
+3. **Ubuntu Desktop (one-time phone trust + Wi-Fi ADB):**
+   * Plug each Pixel 4 into the Ubuntu Desktop USB port once (5 seconds) and tap **Always allow** so the desktop's `~/.android/adbkey` is trusted.
+   * Verify Screen Lock is set to **None** on dedicated test phones (required for Android 17 remote foreground start from sleep).
+   * Run `./android_recorder/tools/connect_fleet.sh --from-usb --try-adb-root` (or `./android_recorder/tools/deploy_fleet.sh --try-adb-root`), unplug all USB cables, spread the 6 phones around the room on wall chargers, and reconnect with `./android_recorder/tools/connect_fleet.sh`.
+4. **Ubuntu Desktop (Dropbox server + firewall):**
+   ```bash
+   sudo ufw allow 47821/tcp && sudo ufw allow 47821/udp   # if UFW is active
+   python3 android_recorder/tools/dropbox_server.py --out ./recordings/uploads
+   ```
+
+### 8.2 Audited Code & Infrastructure Gaps to Close First
+
+| Gap ID | Status | Component / Files | What Is Missing Today | Concrete Fix |
+| :--- | :--- | :--- | :--- | :--- |
+| `G1` | `TODO` | `android_recorder/`: `AndroidManifest.xml`, `MainActivity.kt`, `RecorderForegroundService.kt` | **No remote start/stop/sync over ADB & split session folders:** `RecorderForegroundService` is `exported="false"`, `MainActivity` has no remote control intents, and each phone invents its own timestamped `sessionId` (`yyyyMMdd_HHmmss_<phoneId>`), splitting 6 simultaneous phones into 6 separate upload folders. | Add `action` (`start` / `stop` / `sync_now`), `record_video`, and `session_id` intent extras to `MainActivity.kt` (plus `setShowWhenLocked(true)` + `setTurnScreenOn(true)` so Android 17 allows foreground mic/camera capture from screen-off sleep with Screen Lock = None). Pass optional shared `session_id` through to `RecorderForegroundService.kt` so `dropbox_server.py` stores all 6 phones under one shared session folder. |
+| `G2` | `TODO` | Ubuntu Desktop + Corp Laptop (`~/.android/`) | **ADB key trust & debug APK signing mismatch:** Phones only trust the corp laptop's ADB key; building debug APKs on two different hosts creates different `~/.android/debug.keystore` signatures (`INSTALL_FAILED_UPDATE_INCOMPATIBLE` on wireless `adb install -r`). | Tap "Always allow" once per phone on Ubuntu Desktop USB; share one debug keystore across build hosts (or run one clean `adb uninstall com.bettermic.recorder` when switching build machines). |
+| `G3` | `TODO` | Ubuntu Desktop UFW + `UploadJobService.kt` | **Firewall blocks & `JobScheduler` upload lag:** UFW blocks LAN auto-discovery/upload on port `47821` if closed; `UploadJobService.scheduleWifiUpload()` can wait under Doze/Battery Saver after a recording stops. | Open TCP+UDP `47821` in UFW; add immediate `sync_now` intent trigger (or run `adb shell cmd jobscheduler run -f com.bettermic.recorder <jobId>`) right after stopping so FLAC uploads start immediately. |
+| `G4` | `TODO` | New Desktop coordinator (`fleet_capture.py`) + RPi ingest | **No single multi-device capture & merge script:** Nothing yet triggers all 6 Wi-Fi Pixel 4s + Raspberry Pi `./record_session` together, collects phone uploads + RPi `rsync` into one folder, writes `session_manifest.json`, and runs `Gate 0` clock-drift alignment. | Build `fleet_capture.py` on the Ubuntu Desktop to drive `connect_fleet.sh`, trigger phones over Wi-Fi ADB + RPi over SSH simultaneously, wait for 6 phone uploads in `dropbox_server.py`, `rsync` the RPi capture into `recordings/<session_id>/rpi_webcams/`, write `session_manifest.json`, and launch `Gate 0` alignment. |
+| `G5` | `TODO` | Ubuntu Desktop toolchain (`JDK`, Android SDK, Pascal CUDA/PyTorch) | **Desktop build & GTX 1080 Ti `sm_61` setup:** Desktop needs JDK 17+ and Android SDK (`cmdline-tools`, `platform-tools`, `build-tools`, `android_recorder/local.properties`) to build APKs. Newest PyTorch wheels dropped Pascal (`sm_61`) kernels. | Install JDK 17+ and Android SDK CLI tools; verify `nvidia-smi`; pin a Pascal `sm_61`-compatible PyTorch + CUDA toolchain (FP32 everywhere, `nvcc -arch=sm_61`) plus `ffmpeg`, `flac`, `scipy`, and `soundfile`. |
+| `G6` | `TODO` | Home Router + Physical Wall Chargers | **Dynamic DHCP IPs & potential USB charger hum:** Phone/RPi IPs can rotate across reboots; cheap switching wall bricks can occasionally couple faint coil whine into nearby mic capsules. | Reserve static DHCP IPs for all 6 Pixel 4s and the Raspberry Pi; inspect one 10-second `quiet_room` FFT per phone while plugged in (unplug during 4-minute captures if any charger hum appears). |
+
