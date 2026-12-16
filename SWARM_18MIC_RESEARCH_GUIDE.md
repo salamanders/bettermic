@@ -1,0 +1,251 @@
+# BetterMic 18-Mic Research & Coordination Guide (`6× Pixel 4` + `GTX 1080 Ti`)
+
+> **Purpose:** Shared technical playbook and coordination contract for **Laptop Agents (Android fleet control, Calibration Wand, capture ops)** and **Desktop Agents (GTX 1080 Ti GPU, physics solvers, custom CUDA kernels, overnight evolution)**.
+>
+> **Relationship to `PROJECT_STATE.md`:** `PROJECT_STATE.md` Section 1 holds the committed baseline plan. This guide defines the **active R&D testbed** for turning 6 working LineageOS Pixel 4 phones (18 raw microphones + 6 wide cameras + 6 speakers + 6 IMUs) plus an offline GTX 1080 Ti into real acoustic "Zoom and Enhance."
+
+---
+
+## 1. Scope Lock (Read First)
+
+### In Scope (Active Research Track)
+1. **Optical-Acoustic Calibration Wand** (5G Zadoff-Chu / perfect periodic sequences + synced OLED light-speed timecode flash + body-shadow spin + multi-wand orthogonal MIMO + closed-loop active probe synthesis).
+2. **Acoustic VLBI Clock-Spline Lock & 6-Camera 3D Geometry** (sub-millisecond/microsecond software sync across 6 independent phone crystals + zero-tape-measure 3D phone and room mapping).
+3. **Reverse Holography & Optimal 6-Phone Placement Solver** (30-second perimeter sweep -> GPU recommends best 6 phone spots).
+4. **Sub-1.5 kHz Room-Mirror Inversion (MINT / Time Reversal) + High-Frequency Triplet/Energy Fusion + Radio-Astronomy Peeling (CLEAN)**.
+5. **On-Demand Per-Room 3D Neural Acoustic Field & Audio Gaussian Splatting** (tiny scene-overfitted differentiable room twin, including back-turned and around-the-corner reflection switching).
+6. **Virtual Array Super-Resolution** (neural spatial covariance matrix upsampling to kill wide-gap grating lobes).
+7. **Passive Ambient-Noise Green's Function Tomography** (silent drift tracking from HVAC/background noise mid-session).
+8. **Autonomous Living-Room Acoustic Compiler on GTX 1080 Ti** (overnight LLM coding agent evolving solvers + custom Pascal FP32 CUDA C++ kernels against unhackable physical ground truth).
+9. **Zero-Training Physics-Locked Diffusion (`Uni-ArrayDPS` / `MNMF-DPS`) & Cast-Locked Generative Studio Polish** (voice prints inside separation + Flow Matching / Schrödinger Bridge restoration + Best-of-N 18-mic physical verification).
+10. **Low-Cost Physical Multipliers** (spread placement, dedicated Noise Shield phone, artificial outer-ear pinna baffles, seismic floor footstep canceller, adult/pet-free 19–22 kHz active sonar).
+
+### Explicitly Out of Scope Right Now (Do NOT Build)
+* **Play-script / dialogue text guidance** — deferred.
+* **Rear-telephoto lip-reading / visual mouth-motion separation** — deferred.
+* **Pixel 4 Soli 60 GHz radar & IR face-unlock sensors** — locked inside Android vendor firmware/TEE; do not chase.
+* **Live auditorium PA (<15 ms)** — parked for V1; all experiments in this guide target **offline post-capture processing**.
+
+---
+
+## 2. Hardware Inventory & Machine Roles
+
+| Machine / Hardware | Specs & Constraints | Owned Responsibilities |
+| :--- | :--- | :--- |
+| **6× Pixel 4 Phones (`flame`)** | LineageOS 24.0 (`android_recorder/`): **18 raw mics total** (`48 kHz`, 24-bit `UNPROCESSED`, 3 ch/phone: `Bottom` + `Back` camera-bump ~14 cm apart matched flat + `Top` pinhole ~9–10 dB quieter); **6 front wide fixed-focus 90° cameras** (`1920×1080 @ 4.0 fps`, `-2.0 EV` lock, per-frame `CLOCK_BOOTTIME` `SENSOR_TIMESTAMP` in `video_frames.csv`); **stereo speakers** (clean above ~250 Hz); **gravity/compass/lux/bump IMU** (`sensors.csv`, `meta.json`). | Capture zero-gap 30-min chunks (`audio_000.wav`/`flac`, `video_000.mp4`, `timestamps.csv`, `video_frames.csv`, `sensors.csv`, `meta.json`). One optional 7th phone (or 6th phone pre-placement) acts as the **Calibration Wand**. |
+| **Laptops (Android Control)** | ADB/USB fleet control, Android SDK/Gradle builds, LAN dropbox server (`android_recorder/tools/dropbox_server.py` on port `47821`). | Keep `android_recorder/` strictly **zero-runtime-dependency** (no AndroidX, Compose, WorkManager, GApps). Provision phones (`pixel4_lineageos_24/provision_pixel4s.sh`), deploy APKs (`android_recorder/tools/deploy_fleet.sh`), build/play Calibration Wand audio+OLED beacon, label phone roles in `session_manifest.json`, receive verified uploads, and push raw session bundles to the Desktop GPU over LAN. |
+| **Desktop (GPU Compute)** | **NVIDIA GTX 1080 Ti** (Pascal GP102, **11 GB VRAM**, **3,584 FP32 cores**, **484 GB/s memory bandwidth**, CUDA compute capability `6.1`, **0 Tensor Cores**). | **Use FP32 everywhere** (FP16/BF16 is slow on Pascal; avoid modern PyTorch wheels that dropped `sm_61` — use Pascal-compatible CUDA 12.x + custom **FP32 CUDA C++ kernels**, CuPy, or `sm_61`-compiled PyTorch). Run VLBI sync, 3D reconstruction, room twins, autonomous LLM code evolution, `Uni-ArrayDPS`, generative restoration, and write benchmark reports + adaptive wand probes back for the laptops. |
+
+---
+
+## 3. Laptop ↔ Desktop Coordination Contract
+
+### 3.1 What Goes in Git vs. LAN Transfer
+* **Committed to Git (`main` or feature branches):** Code, custom CUDA kernels, Calibration Wand generator/app, experiment configs, this guide, and lightweight JSON/Markdown result summaries under `experiments/results/<session_id>/`.
+* **NEVER committed to Git (gitignored under `uploads/` and `recordings/`):** Raw WAV/FLAC/MP4 recordings, model weights, or private living-room video. Transfer raw sessions over local LAN (`rsync`, SMB, or `dropbox_server.py` running directly on the Desktop GPU or synced from a Laptop).
+
+### 3.2 Standardized Multi-Phone Session Bundle Layout
+Every multi-phone test capture must use a single session folder name `YYYYMMDD_HHMMSS_<test_id>` containing:
+
+```text
+recordings/YYYYMMDD_HHMMSS_<test_id>/
+  session_manifest.json          # Written by Laptop operator/agent before transfer
+  wand_probe/                    # Optional: exact digital WAV + OLED frame schedule played by Wand
+    probe_signal.wav             # Exact 48 kHz dry waveform emitted by Calibration Wand
+    oled_schedule.csv            # frame_idx, sample_offset, rgb_code, binary_id
+    wand_internal_mic.wav        # Optional near-field self-recording for speaker deconvolution
+  phones/
+    <phone_id_1>/                # Exact dropbox_server.py output per Pixel 4
+      meta.json                  # schemaVersion=1, audio/video chunks, gravity/compass
+      audio_000.flac             # (or .wav) 48 kHz 24-bit 3-ch UNPROCESSED
+      timestamps.csv             # CLOCK_BOOTTIME audio frame timestamps
+      video_000.mp4              # Optional 4 fps 1080p front wide (-2 EV)
+      video_frames.csv           # Per-frame SENSOR_TIMESTAMP (CLOCK_BOOTTIME ns)
+      sensors.csv                # Orientation, lux, bump/tilt logs
+    <phone_id_2>/ ...
+```
+
+### 3.3 Required `session_manifest.json` Schema
+The Laptop agent generates this JSON alongside each session so the Desktop GPU knows phone roles, hardware hacks, and exact test segments without guessing:
+
+```json
+{
+  "schemaVersion": 1,
+  "sessionId": "20261217_190000_livingroom_wand_v1",
+  "roomLabel": "living_room",
+  "roomDimensionsApproxM": [5.0, 4.2, 2.6],
+  "tempC": 21.0,
+  "phones": [
+    {"phoneId": "pixel4_01", "role": "perimeter_mic", "hasVideo": true, "mount": "mantel_left", "physicalHack": "none"},
+    {"phoneId": "pixel4_02", "role": "perimeter_mic", "hasVideo": true, "mount": "bookshelf_right", "physicalHack": "pinna_foam_v1"},
+    {"phoneId": "pixel4_03", "role": "perimeter_mic", "hasVideo": true, "mount": "tv_stand_center", "physicalHack": "none"},
+    {"phoneId": "pixel4_04", "role": "close_reference_target", "hasVideo": false, "mount": "couch_endtable", "physicalHack": "none"},
+    {"phoneId": "pixel4_05", "role": "noise_shield", "hasVideo": false, "mount": "aimed_at_tv_hvac", "physicalHack": "none"},
+    {"phoneId": "pixel4_06", "role": "seismic_floor", "hasVideo": false, "mount": "wood_floor_contact", "physicalHack": "floor_contact"}
+  ],
+  "segmentsSec": {
+    "quiet_room": [0, 10],
+    "phone_chirp_handshake": [10, 20],
+    "wand_walk_and_spins": [20, 80],
+    "solo_human_walk": [80, 140],
+    "close_to_ref_phone": [125, 140],
+    "rival_sound_solo": [140, 200],
+    "live_overlap_chaos": [200, 240]
+  },
+  "notes": "TV played podcast during rival_sound_solo and live_overlap_chaos; no pets/kids present."
+}
+```
+
+### 3.4 Desktop → Laptop Feedback Loop
+After the Desktop finishes an experiment, it writes `experiments/results/<session_id>/summary.json` (committed to Git) and optionally drops `experiments/probes/<session_id>_probe_spec.json` (parametric probe spec — since `*.wav` is gitignored, the Laptop synthesizes the bit-identical WAV locally from the spec) plus `placement_map.json` to guide phone repositioning.
+
+```mermaid
+flowchart LR
+    LAP["Laptop (Android Control): Provision Phones + Run Wand + Collect Uploads + Write session_manifest.json"] -- "LAN Sync (Raw 18-Mic + 6-Cam Bundle)" --> DESK["Desktop (GTX 1080 Ti): VLBI Sync + Room Twin + Custom FP32 CUDA + Overnight Evolution + Uni-ArrayDPS"]
+    DESK -- "Git Commit (summary.json + Experiment Log)" --> LAP
+    DESK -- "Git Commit (probe_spec.json + Optimal 6-Phone Map)" --> LAP
+```
+
+---
+
+## 4. Standard Living-Room Capture & Unhackable Scoring Protocol
+
+### 4.1 The 4-Minute Standard Living-Room Test (`LR4M`)
+Scatter the 6 phones wide across the room (varying height and distance, avoiding identical symmetrical corners) and run:
+
+1. **0–10 s (`quiet_room`):** Total silence to capture HVAC/fridge noise spatial covariance and per-capsule noise floors.
+2. **10–20 s (`phone_chirp_handshake`, optional):** Each phone plays a 1-second sweep sequentially while the other 5 listen (up to 90 phone-to-phone impulse responses).
+3. **20–80 s (`wand_walk_and_spins`):** Walk slowly through all zones carrying the Calibration Wand playing repeating 150 ms Zadoff-Chu bursts + synced OLED flash. Pause at 4 spots to hold the wand at mouth height and spin 360° (human head/torso shadow map).
+4. **80–140 s (`solo_human_walk`):** Walk the room speaking naturally. Spend the final 15 seconds (`close_to_ref_phone`) speaking 30 cm from one designated phone (`close_reference_target`) to harvest a real close-mic voice print and Leave-One-Phone-Out ground truth.
+5. **140–200 s (`rival_sound_solo`):** Remain silent while a loud TV, Bluetooth speaker podcast, or second person talks in the room.
+6. **200–240 s (`live_overlap_chaos`):** Walk and talk simultaneously while the TV or second person plays/talks at full volume (including stepping near walls, turning your back, and stepping into a doorway).
+
+### 4.2 Unhackable Physical Metrics (Zero MOS Reward Hacking)
+> [!CAUTION]
+> **Anti-Reward-Hacking Rule:** Recent December 2026 studies (*On the Pitfalls of Optimizing Predicted Speech Quality Scores*) proved that optimizing directly against neural quality predictors (`DNSMOS`, `UTMOS`, `PESQ`) triggers Goodhart's Law — scores rise while real listening quality degrades. **Never** use a predicted MOS score as an optimization loss or evolutionary fitness target.
+
+Score every solver strictly on **four real physical benchmarks** (plus blind human A/B listening):
+
+1. **Leave-One-Phone-Out Close-Mic Match (`LOPO-SDR` & `LOPO-LSD`):** During `close_to_ref_phone`, hide the close phone completely. Measure how closely the solver running strictly on the **15 distant microphones** reconstructs the actual close-mic waveform recorded 30 cm from the speaker's mouth.
+2. **Real-Air Linear Remix Separation (`Remix-SISDR`, `Remix-SIR`, `Remix-WER`):** Because air propagation is linear, sum aligned `solo_human_walk` (18 channels) + `rival_sound_solo` (18 channels) at 0 dB and −5 dB SNR. This yields a 100% real-living-room overlap mixture with exact per-mic ground truth.
+3. **18-Channel Forward Physical Residual (`Phys-Res-dB`):** Project the solver's estimated dry voices back through the learned 18-mic room impulse responses and measure unexplained residual energy across all 18 raw channels. Flags both invented generative syllables and over-suppressed speech.
+4. **Live Chaos Intelligibility & Leakage (`Chaos-WER`, `Chaos-Leak-dB`):** Run ASR (`Whisper`) + human listening on `live_overlap_chaos` (held-out real simultaneous overlap).
+
+---
+
+## 5. Experimental Roadmap (Theories `Gate 0` through `T10`)
+
+Run in staged order. Do not jump to generative polish (`T9`) before `Gate 0`, `T1`, and `T2` confirm clean time alignment and real 18-mic data quality.
+
+### `Gate 0` — Pixel 4 Fleet Clock Curvature, 3-Mic Mapping & Chunk Stitching
+* **Hypothesis:** Six LineageOS Pixel 4 phones capture gapless 30-min 3-channel 48 kHz 24-bit audio (`Bottom`, `Back`, `Top`) whose relative crystal drift follows a smooth low-order curve trackable to <20 µs.
+* **Laptop Task:** Run Checks 3 & 4 from `PROJECT_STATE.md` Section 7.6 (90-min Airplane-Mode capture with start/mid/end claps across 2+ phones; verify `audio_000` -> `audio_001` zero-sample drop and `dropbox_server.py` upload).
+* **Desktop Task:** Measure exact per-phone SRO (ppm), midpoint thermal curvature (µs off linear), per-capsule `Bottom`/`Back`/`Top` relative gain and phase slope, and verify `video_frames.csv` `SENSOR_TIMESTAMP` alignment against `timestamps.csv`.
+* **Pass Gate:** Zero dropped samples across chunk rotation; midpoint clock curvature characterized; clean internal 14 cm `Bottom`-to-`Back` phase coherence confirmed.
+
+### `T1` — Optical-Acoustic Calibration Wand (5G Zadoff-Chu + OLED Timecode + Active Probing)
+* **Hypothesis:** Playing repeating 150 ms Zadoff-Chu (CAZAC) sequences (`250 Hz–18 kHz`) paired with a synced 4 Hz high-contrast OLED binary/color flash produces **400+ exact, echo-resolved 3D room impulse responses in 60 seconds** with millimeter time-of-flight and zero tape measures.
+* **Laptop Task:**
+  * Build a minimal standalone Wand generator/player (HTML/WebAudio or tiny zero-dep Android activity on a 7th phone) emitting:
+    * Constant-amplitude **150 ms Zadoff-Chu bursts** (flat spectrum `250 Hz–18 kHz`, zero periodic autocorrelation sidelobes; respects Pixel 4 speaker <250 Hz roll-off; optionally add a portable BT speaker or TV subwoofer sweep for `50–250 Hz`).
+    * Full-screen bright **OLED optical timecode** locked to exact audio sample indices (4 Hz Gray-code / RGB tile pattern visible cleanly under the stationary phones' `-2.0 EV` 4 fps exposure lock).
+    * Optional near-field self-recording on the Wand's own mic to divide out speaker distortion.
+    * **Variant `T1b` (Multi-Wand Orthogonal MIMO):** Two phones playing mutually orthogonal Zadoff-Chu roots simultaneously to map room + two-body scattering in half the time.
+* **Desktop Task:**
+  * Decode OLED optical timestamps from the 6 cameras (`video_000.mp4` + `video_frames.csv`) to triangulate the Wand's 3D path and extract absolute audio launch timestamps.
+  * Cross-correlate all 18 raw audio channels against `probe_signal.wav` to extract 6–7 full 18-channel RIRs per second.
+  * **Variant `T1c` (Closed-Loop "Room Talks Back"):** Compute spatial/frequency Fisher-information uncertainty across the room volume, commit a targeted `probe_spec.json` + target room coordinates, and let the Laptop synthesize and play the 15-second follow-up probe.
+* **Pass Gate:** Wand-derived 3D mic localization agrees with tape-measured spot checks within 3 cm; direct + first-order wall reflection peaks resolve cleanly above 20 dB SNR while walking at 0.5–1.0 m/s.
+
+### `T2` — Acoustic VLBI Clock-Spline Solver & 6-Camera 3D Self-Calibration
+* **Hypothesis:** Solving continuous per-phone clock splines $\tau_i(t)$ jointly from wand timecodes, natural room transients (claps, plosives, footsteps), and triplet closure consistency ($\tau_{AB}+\tau_{BC}+\tau_{CA}=0$) locks all 6 independent phone crystals to sub-50 µs without cables.
+* **Laptop Task:** Ensure all 6 phones capture `sensors.csv` (gravity + compass) and enable 4 fps front video on at least 2–4 wide-view phones.
+* **Desktop Task:** Implement GPU-accelerated VLBI fringe-fitting (generalized cross-correlation + cubic B-spline drift solver + RANSAC outlier rejection) and multi-view visual/acoustic bundle adjustment for all 18 capsule 3D coordinates.
+* **Pass Gate:** Residual cross-phone timing jitter <30 µs across a 10-minute session (sufficient for coherent wave-phase processing up to ~1.5 kHz).
+
+### `T3` — Reverse Holography & Optimal 6-Phone Placement Solver
+* **Hypothesis:** By acoustic reciprocity, walking 1 recording phone slowly around the room perimeter for 30 seconds while 1 stationary phone plays a Zadoff-Chu probe maps a 300-point acoustic hologram of the room, allowing the GPU to pick 6 phone positions that outperform arbitrary placement.
+* **Laptop Task:** Record a 30-second perimeter sweep (`role: "hologram_sweep_mic"` walking along candidate mounting surfaces while `role: "stage_source"` stays stationary).
+* **Desktop Task:** Reconstruct room standing-wave nulls and reflection density across candidate perimeter points; run greedy/submodular D-optimal subset selection to output the top 6 phone locations (`placement_map.json`).
+* **Pass Gate:** GPU-recommended 6-phone layout beats arbitrary clustered or naive symmetric placement by >=3 dB on `Remix-SISDR` / `LOPO-SDR`.
+
+### `T4` — Sub-1.5 kHz Room-Mirror Inversion (MINT) + High-Freq Triplet/Energy Fusion + CLEAN Peeling
+* **Hypothesis:** Below ~1.5 kHz, 18 spaced paths rarely share spectral zeros, so regularized Multi-Channel Inverse Filtering (MINT / time-reversal focusing) turns early wall echoes into constructive gain; above ~1.5 kHz (where 2 cm head motion scrambles cross-meter phase), fusing per-phone 14 cm coherent triplets with cross-phone energy triangulation plus radio-astronomy CLEAN iterative peeling maximizes overlap separation.
+* **Desktop Task:**
+  * Implement dual-band solver: coherent 18-ch regularized MINT/LCMV + multi-frame WPE below `f_split` (sweep `1.0–1.8 kHz`), switching smoothly to per-phone 3-ch Bloch/SRP + ILD + iterative CLEAN wavefield subtraction above `f_split`.
+  * Compare against single-phone best mic, simple 6-phone switching, and `bloch_glrt_eval.py` baseline.
+* **Pass Gate:** Beats best single phone AND simple phone switching by >=6 dB `Remix-SIR` and >=4 dB `LOPO-SDR` without musical-noise artifacts.
+
+### `T5` — On-Demand Per-Room 3D Neural Acoustic Field & Audio Gaussian Splatting
+* **Hypothesis:** A compact scene-specific neural field or explicit Audio Gaussian Splatting model (1M–5M params, trained in 2–5 minutes on the GTX 1080 Ti exclusively for this room from `T1` wand RIRs + `solo_human_walk`) captures exact room echoes, head/torso shadows, and back-turned reflection paths better than analytic geometry.
+* **Desktop Task:**
+  * Fit a differentiable per-room acoustic model mapping `(x, y, z, yaw)` -> 18-ch early-reflection transfer signature (regularized by acoustic reciprocity and smooth spatial variation).
+  * Test specifically on **back-turned** and **around-the-corner / doorway** segments of `live_overlap_chaos` to measure automatic reflection-path switching.
+* **Pass Gate:** Reduces held-out 18-channel RIR prediction error by >=25% vs. free-field geometry and improves back-turned speech clarity by >=3 dB `LOPO-SDR`.
+
+### `T6` — Virtual Array Super-Resolution (Neural Covariance Matrix Upsampling)
+* **Hypothesis:** Predicting dense virtual-array spatial covariance statistics from the 6 sparse 3-mic phones suppresses wide-baseline spatial-aliasing grating lobes.
+* **Desktop Task:** Train a lightweight 2D time-frequency CNN / frequency-dynamic conv module on simulated + `T1`-measured living-room RIRs to upsample 18-ch SCMs to a virtual 48–64 mic aperture; evaluate spatial heatmap sharpness and `Remix-SIR`.
+* **Pass Gate:** Measurable sidelobe/grating-lobe reduction (>3 dB peak-to-sidelobe improvement) and positive `Remix-SISDR` lift over raw 18-ch covariance.
+
+### `T7` — Passive Ambient-Noise Green's Function Tomography
+* **Hypothesis:** Cross-correlating diffuse background room noise (`quiet_room` and inter-utterance pauses) across phone pairs recovers inter-phone direct + early reflection delays silently, tracking temperature-driven speed-of-sound shifts over long sessions with zero mid-show chirps.
+* **Desktop Task:** Compute whitened (PHAT/one-bit) ambient-noise cross-correlations across 1-min, 5-min, and 15-min windows; compare extracted peak arrival delays against `T1` / `phone_chirp_handshake` ground truth.
+* **Pass Gate:** Recovers inter-phone direct-path delay within 0.2 ms passively from normal living-room/auditorium ambient noise alone.
+
+### `T8` — Autonomous Living-Room Acoustic Compiler (Overnight LLM + Custom Pascal FP32 CUDA)
+* **Hypothesis:** An autonomous LLM coding loop running overnight on the GTX 1080 Ti — reading a physics autopsy dossier of the room, writing custom **FP32 CUDA C++ kernels** for Pascal (`sm_61`), and evolving DSP + tiny room-overfitted neural architectures over 100+ runs against unhackable physical scores (`LOPO-SDR`, `Remix-SISDR`, `Phys-Res-dB`) — will outperform any hand-tuned general pipeline.
+* **Desktop Task:**
+  1. Build the **Physics Autopsy Script** producing `room_dossier.json` (measured RT60 per octave band, dominant wall bounce delays in ms, room standing-wave peak Hz, per-phone clock drift ppm, stationary noise peaks, per-mic SNR and clipping headroom).
+  2. Build the **Fixed Unhackable Evaluator (`eval_suite.py`)** that the LLM agent is **forbidden to edit** (outputs `LOPO-SDR`, `Remix-SISDR`, `Remix-SIR`, `Phys-Res-dB`, `Chaos-WER`, and runtime seconds).
+  3. Build the **Autonomous Evolution Harness**: LLM inspects `room_dossier.json` + previous benchmark diffs -> edits solver code and custom `.cu` FP32 CUDA kernels (e.g., fused 18×18 complex Hermitian Cholesky/MVDR/MINT, batched STFT/WOLA, warp-level reductions) -> compiles with `nvcc -arch=sm_61 -O3 --use_fast_math` -> runs training/inference on GTX 1080 Ti -> keeps commit only if held-out physical score improves.
+  4. Build an **Interactive 3D "Zoom and Enhance" Player** (web or desktop UI): click any 3D spot in the living room, drag a focus radius slider (`2.0 m` down to `0.25 m`), and listen to the compiled solver re-focus live or on demand.
+* **Pass Gate:** Custom FP32 CUDA kernels achieve >=5× speedup over PyTorch/NumPy baseline on GTX 1080 Ti; overnight evolution beats the best hand-coded `T4`/`T5` baseline by >=2 dB on held-out `LOPO-SDR` and `Remix-SISDR`.
+
+### `T9` — Zero-Training `Uni-ArrayDPS` / `MNMF-DPS` & Cast-Locked Generative Studio Polish
+* **Hypothesis:** Combining spatial physics with generative speech priors — using either training-free multi-channel Diffusion Posterior Sampling (`Uni-ArrayDPS` / `MNMF-DPS`) or Conditional Flow Matching / Latent Schrödinger Bridges (`VoiceBridge` / `FlowSE`) anchored by a 15-second close-mic voice print and **Best-of-N 18-mic physical verification** — upgrades distant room speech to close-mic studio quality with zero invented words.
+* **Desktop Task:**
+  * **Stage A (Voice Prints Inside Separation):** Extract speaker embeddings from `close_to_ref_phone` (or automatically harvested closest-phone solo moments) and fuse with spatial cues to split shoulder-to-shoulder overlap.
+  * **Stage B (Zero-Training `Uni-ArrayDPS` / `MNMF-DPS`):** Plug `T1`/`T5` room transfer functions + explicit diffuse noise SCM into a frozen clean-speech diffusion prior on GTX 1080 Ti (FP32).
+  * **Stage C (Best-of-N Physically Verified Restoration):** Generate `N = 8..16` Flow Matching / Bridge restoration candidates for hard overlap phrases; project every candidate back through the 18-mic room forward operator; pick the candidate minimizing `Phys-Res-dB` + speaker-embedding drift + ASR divergence.
+* **Pass Gate:** Dramatic perceptual clarity jump in blind A/B listening vs. pure spatial output, **with equal or lower `Chaos-WER`** (strictly zero hallucinated words) and low `Phys-Res-dB`.
+
+### `T10` — Low-Cost Physical Multipliers & Specialized Phone Roles
+* **Hypothesis:** Simple physical hacks multiply software separation at nearly zero cost.
+* **Laptop / Operator Tasks (test one variable at a time against baseline `LR4M`):**
+  1. **Spread Perimeter vs. Clustered Placement:** Compare 4 perimeter + 2 wide-elevated phones against 6 phones clustered on one table (expect +10 to +14 dB free SNR).
+  2. **Noise Shield Phone (`role: "noise_shield"`):** Point 1 phone directly at the TV/HVAC/audience; Desktop runs multi-channel adaptive noise cancellation using it as a dedicated interference reference.
+  3. **\$1 Artificial Outer-Ear (Pinna) Baffles (`physicalHack: "pinna_foam_v1"`):** Attach a small asymmetric foam or 3D-printed wedge next to each phone's capsules to create elevation and front/back HRTF spectral notches; re-run `T1` Wand calibration and measure 3D localization accuracy gain.
+  4. **Seismic Floor Phone (`role: "seismic_floor"`):** Place 1 phone directly on a hollow wood floor/stage deck to capture structural footsteps milliseconds ahead of airborne sound; Desktop runs causal/non-causal adaptive cancellation to strip stomps from the other 15 air mics.
+  5. **Near-Ultrasound 19–22 kHz Active Sonar (Living Room Only — No Pets/Kids):** Emit silent 19–22 kHz FMCW sonar chirps to track speaker movement in pitch darkness with millimeter range resolution. *(Strictly forbidden in school theaters or around pets/children.)*
+* **Pass Gate:** Keep only physical hacks that show a measured >=2 dB improvement on `LOPO-SDR`, `Remix-SIR`, or footstep/interference rejection.
+
+---
+
+## 6. Hard Hardware & Physics Guardrails
+
+1. **GTX 1080 Ti (`sm_61`) Compute Rules:** Run **FP32**. Pascal has 11 GB VRAM and 484 GB/s memory bandwidth (ideal for FFTs, batched 18×18 complex linear algebra, and custom CUDA C++ kernels) but no Tensor Cores. Pin a Pascal-compatible CUDA/PyTorch environment on the Desktop before running overnight loops.
+2. **Above ~1.5–2 kHz Phase Ceiling:** A 2 cm head movement flips cross-meter wave phase by 180°. Do not chase coherent 18-mic wave summing above ~1.5 kHz on moving humans; use coherent per-phone 3-mic triplets + energy/room-kernel/neural/generative fusion in the highs.
+3. **Pixel 4 Speaker Bass Limit:** Pixel 4 speakers roll off and distort below ~250 Hz. Keep phone-emitted Zadoff-Chu wand probes band-limited to `250 Hz–18 kHz`, and use a small Bluetooth speaker or room TV for sub-250 Hz room-mode calibration if needed.
+4. **Zero-Dependency Android Rule:** Keep `android_recorder/` free of AndroidX, Compose, WorkManager, and Google Play Services so it continues to run reliably on de-Googled LineageOS Pixel 4s.
+5. **No Speculative Pipelines Before Real Data:** Always validate each stage directly against real 6-phone living-room captures before stacking the next stage.
+
+---
+
+## 7. Shared Experiment Log (Updated by Laptop & Desktop Agents)
+
+Commit updates to this table as each stage runs so all machines stay synchronized:
+
+| ID | Theory / Gate | Status | Session ID | Laptop Owner Notes | Desktop GTX 1080 Ti Metrics | Verdict |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `Gate 0` | 90-min clock curvature + 3-ch stitching | `TODO` | — | Run Checks 3–4 on 2–6 Pixel 4s | Measure SRO ppm, curvature µs, chunk gaps | Pending |
+| `T1` | Optical-Acoustic Calibration Wand (Zadoff-Chu + OLED) | `TODO` | — | Build wand player + run `LR4M` | RIR SNR, 3D ToF error (cm) | Pending |
+| `T2` | VLBI Clock Spline + 6-Cam 3D Geometry | `TODO` | — | Enable 4 fps video on 2–4 phones | Clock residual (µs), mic pos error (cm) | Pending |
+| `T3` | Reverse Holography Optimal Placement | `TODO` | — | 30 s perimeter sweep | `LOPO-SDR` / `Remix-SISDR` delta vs. naive | Pending |
+| `T4` | Sub-1.5 kHz MINT + Triplet/CLEAN Dual-Band | `TODO` | — | — | `Remix-SIR`, `LOPO-SDR`, runtime | Pending |
+| `T5` | Per-Room 3D Neural Field / AudioGS | `TODO` | — | Include back-turned + doorway walk | Held-out RIR error %, back-turned `LOPO-SDR` | Pending |
+| `T6` | Neural Covariance Upsampling | `TODO` | — | — | Sidelobe drop (dB), `Remix-SISDR` | Pending |
+| `T7` | Passive Ambient-Noise Tomography | `TODO` | — | Include 10+ min quiet/idle capture | Passive ToF error vs. wand (ms) | Pending |
+| `T8` | Overnight LLM + Pascal FP32 CUDA Compiler | `TODO` | — | — | CUDA speedup (×), overnight `LOPO-SDR` lift | Pending |
+| `T9` | `Uni-ArrayDPS` + Voice-Locked Flow Polish | `TODO` | — | Include 15 s close-mic voice print | Blind A/B, `Chaos-WER`, `Phys-Res-dB` | Pending |
+| `T10` | Physical Multipliers (Spread, Shield, Pinna, Seismic, Sonar) | `TODO` | — | A/B capture per hack | Per-hack SNR / SIR / footstep drop (dB) | Pending |
