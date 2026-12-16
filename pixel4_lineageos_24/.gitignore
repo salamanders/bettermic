@@ -7,3 +7,4 @@ apks/
 # Device-specific snapshots & backups (contain device serials / user data — NEVER commit)
 device_snapshot_*.txt
 backups/
+fleet_hosts.txt

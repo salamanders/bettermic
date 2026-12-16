@@ -37,6 +37,9 @@ SKIP_APPS=0
 SKIP_QUIET_UI=0
 SKIP_BATTERY=0
 SKIP_VERIFY=0
+ENABLE_WIFI_ADB=1
+WIFI_ADB_PORT=5555
+FLEET_HOSTS_FILE=""
 EXTRA_APKS=""
 FILTER_SERIAL=""
 ASSUME_YES=0
@@ -62,6 +65,13 @@ while [ "$#" -gt 0 ]; do
     --keep-awake-usb|--stay-awake-usb) STAY_AWAKE_USB=1; shift ;;
     --skip-airplane)          SKIP_AIRPLANE=1; shift ;;
     --open-wallpaper)         OPEN_WALLPAPER=1; shift ;;
+    --no-wifi-adb)            ENABLE_WIFI_ADB=0; shift ;;
+    --wifi-port)
+      [ "$#" -lt 2 ] && { echo "ERROR: --wifi-port requires a port number." >&2; exit 2; }
+      WIFI_ADB_PORT="$2"; shift 2 ;;
+    --fleet-hosts)
+      [ "$#" -lt 2 ] && { echo "ERROR: --fleet-hosts requires a file path." >&2; exit 2; }
+      FLEET_HOSTS_FILE="$2"; shift 2 ;;
     --apk)
       [ "$#" -lt 2 ] && { echo "ERROR: --apk requires a path." >&2; exit 2; }
       if [ -n "$EXTRA_APKS" ]; then
@@ -88,16 +98,17 @@ while [ "$#" -gt 0 ]; do
       cat <<'EOF'
 Usage: provision_pixel4s.sh [OPTIONS]
 
-Single-command bulk fixer-upper for all connected USB Google Pixel 4 (flame) phones:
+Single-command bulk fixer-upper for all connected Google Pixel 4 (flame) phones:
   1. Downloads & SHA-256 verifies LineageOS 24.0 + MindTheGapps 17 once (reuses files/).
-  2. Upgrades or clean-installs each Pixel 4 (unattended phase first, then guided).
+  2. Upgrades or clean-installs each USB Pixel 4 (unattended phase first, then guided).
   3. Installs APKs (apks/*.apk, --apk <path>, and sibling android_recorder APK if built),
      grants runtime permissions, and Doze-whitelists com.bettermic.recorder.
   4. Silences haptics/UI sounds/DND/volumes/heads-up/LED and disables background bloat
      (Google Search/-1 screen, hotword listeners, Wellbeing, Android Auto, etc.).
   5. Applies AMOLED pure-black theme/wallpaper, 60 Hz cap, Bluetooth/Location/NFC off,
      Airplane Mode + Wi-Fi on (when no SIM), and 90% Charging Control.
-  6. Runs post-upgrade verification & saves device_snapshot_after_<serial>.txt.
+  6. Runs post-upgrade verification, saves device_snapshot_after_<serial>.txt, and
+     enables Wireless ADB on TCP port 5555 (saving IPs to fleet_hosts.txt).
 
 Options:
   --dry-run               Read-only fleet scan, APK check, & settings preview.
@@ -110,7 +121,8 @@ Options:
   --include-android-data  With --backup, also pull /sdcard/Android/data.
   --apk <path>            Extra APK to install on every phone (repeatable).
   --skip-apps             Skip APK installation, permission grant, & Doze whitelist.
-  --try-adb-root          Attempt 'adb root' (Rooted debugging) to patch app prefs.
+  --try-adb-root          Attempt 'adb root' (Rooted debugging) to patch app prefs and
+                          set persist.adb.tcp.port so Wireless ADB survives reboots.
   --disable-google-app    Already enabled by bloat cleanup; kept for compatibility.
   --open-settings         If non-root, open Launcher3 & AOSP Keyboard settings on phone.
   --keep-bloat            Do not disable Google Search/-1, hotword, Wellbeing, etc.
@@ -121,12 +133,16 @@ Options:
   --keep-awake-usb        Keep screen on while plugged into USB/AC (default: off).
   --skip-airplane         Skip Airplane Mode (cellular off) even when SIM is absent.
   --open-wallpaper        Open Wallpaper picker after pushing pure_black_1080x2280.png.
+  --no-wifi-adb           Skip enabling Wireless ADB (TCP port 5555) and saving IPs.
+  --wifi-port <port>      Wireless ADB TCP port (default: 5555).
+  --fleet-hosts <path>    File to record serial->IP mappings (default: sibling
+                          ../android_recorder/tools/fleet_hosts.txt if present).
   --timeout-ms <ms>       Screen timeout in ms (default: 60000).
   --charge-limit <pct>    LineageOS Charging Control cap % (default: 90).
   --skip-quiet-ui         Skip quiet-UI / DND / bloat configuration.
   --skip-battery          Skip AMOLED / battery configuration.
   --skip-verify           Skip final verification & snapshot.
-  -s, --serial <serial>   Restrict to one device serial instead of all USB Pixel 4s.
+  -s, --serial <serial>   Restrict to one device serial or IP:port target.
   -y, --yes               Skip initial fleet confirmation prompt.
   -h, --help              Show this help message.
 EOF
@@ -136,6 +152,18 @@ EOF
       exit 2 ;;
   esac
 done
+
+case "$WIFI_ADB_PORT" in
+  ''|*[!0-9]*) echo "ERROR: Invalid --wifi-port '$WIFI_ADB_PORT'." >&2; exit 2 ;;
+esac
+
+if [ -z "$FLEET_HOSTS_FILE" ]; then
+  if [ -d "$ROOT_DIR/../android_recorder/tools" ]; then
+    FLEET_HOSTS_FILE="$ROOT_DIR/../android_recorder/tools/fleet_hosts.txt"
+  else
+    FLEET_HOSTS_FILE="$ROOT_DIR/fleet_hosts.txt"
+  fi
+fi
 
 # ------------------------------------------------------------
 # Checksum & Artifact Helpers
@@ -484,6 +512,7 @@ EOF
 # ------------------------------------------------------------
 FLEET_RECORDS=""
 SEEN_SERIALS=""
+SEEN_HW_SERIALS=""
 
 add_fleet_record() {
   local rec="$1"
@@ -502,10 +531,69 @@ is_seen() {
   esac
 }
 
+mark_hw_seen() { SEEN_HW_SERIALS="${SEEN_HW_SERIALS} $1 "; }
+is_hw_seen() {
+  case "$SEEN_HW_SERIALS" in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_tcp_target() {
+  case "$1" in
+    *:*) return 0 ;;
+    *)   return 1 ;;
+  esac
+}
+
+get_hw_serial() {
+  local target="$1" hw
+  hw="$(adb -s "$target" shell getprop ro.serialno </dev/null 2>/dev/null | tr -d '\r' | awk 'NF{print $1; exit}' || true)"
+  if [ -n "$hw" ]; then
+    printf "%s" "$hw"
+  else
+    printf "%s" "$target"
+  fi
+}
+
+get_wifi_ip() {
+  local target="$1" ip
+  ip="$(adb -s "$target" shell ip -4 addr show wlan0 </dev/null 2>/dev/null \
+    | tr -d '\r' \
+    | awk '/inet / {sub(/\/.*/, "", $2); print $2; exit}' || true)"
+  if [ -z "$ip" ]; then
+    ip="$(adb -s "$target" shell ip route </dev/null 2>/dev/null \
+      | tr -d '\r' \
+      | awk '/wlan0/ {for (i=1; i<=NF; i++) if ($i=="src" && (i+1)<=NF) {print $(i+1); exit}}' || true)"
+  fi
+  printf "%s" "$ip"
+}
+
+upsert_host_entry() {
+  local file="$1" hw="$2" ip="$3" port="$4" model="$5"
+  local dir tmp
+  dir="$(dirname "$file")"
+  mkdir -p "$dir"
+  tmp="${file}.tmp.$$"
+  {
+    echo "# BetterMic Pixel 4 Wireless ADB Fleet (auto-updated; gitignored)"
+    echo "# Format: <hw_serial> <ip> <port> <device>"
+    if [ -f "$file" ]; then
+      awk -v hw="$hw" '
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        $1 != hw { print }
+      ' "$file"
+    fi
+    printf "%s %s %s %s\n" "$hw" "$ip" "$port" "${model:-unknown}"
+  } > "$tmp"
+  mv "$tmp" "$file"
+}
+
 discover_fleet() {
   FLEET_RECORDS=""
   SEEN_SERIALS=""
-  local adb_list fb_list line serial state dev_code locked lineage_ver android_rel has_gapps os_label action fb_prod fb_unlocked
+  SEEN_HW_SERIALS=""
+  local adb_list usb_lines="" tcp_lines="" ordered_lines="" fb_list line serial state hw_serial dev_code locked lineage_ver android_rel has_gapps os_label action fb_prod fb_unlocked
 
   adb_list="$(adb devices 2>/dev/null | tr -d '\r' || true)"
   while IFS= read -r line <&3; do
@@ -514,17 +602,43 @@ discover_fleet() {
       "List of devices attached"*|\**) continue ;;
     esac
     serial="$(printf "%s\n" "$line" | awk '{print $1}')"
+    [ -z "$serial" ] && continue
+    if is_tcp_target "$serial"; then
+      tcp_lines="${tcp_lines}${line}"$'\n'
+    else
+      usb_lines="${usb_lines}${line}"$'\n'
+    fi
+  done 3<<EOF
+$adb_list
+EOF
+  ordered_lines="${usb_lines}${tcp_lines}"
+
+  while IFS= read -r line <&3; do
+    [ -z "$line" ] && continue
+    serial="$(printf "%s\n" "$line" | awk '{print $1}')"
     state="$(printf "%s\n" "$line" | awk '{print $2}')"
     [ -z "$serial" ] && continue
-    if [ -n "$FILTER_SERIAL" ] && [ "$serial" != "$FILTER_SERIAL" ]; then
-      continue
-    fi
-    mark_seen "$serial"
 
     if [ "$state" != "device" ]; then
+      if [ -n "$FILTER_SERIAL" ] && [ "$serial" != "$FILTER_SERIAL" ]; then
+        continue
+      fi
+      mark_seen "$serial"
       add_fleet_record "${serial}|adb:${state}|unknown|unknown|unknown|OFFLINE_OR_UNAUTH"
       continue
     fi
+
+    hw_serial="$(get_hw_serial "$serial")"
+    if [ -n "$FILTER_SERIAL" ] && [ "$serial" != "$FILTER_SERIAL" ] && [ "$hw_serial" != "$FILTER_SERIAL" ]; then
+      continue
+    fi
+    if is_hw_seen "$hw_serial"; then
+      echo "  [SKIP] Duplicate ADB handle $serial (already targeting $hw_serial over USB)."
+      continue
+    fi
+    mark_seen "$serial"
+    mark_seen "$hw_serial"
+    mark_hw_seen "$hw_serial"
 
     dev_code="$(adb -s "$serial" shell getprop ro.product.device </dev/null 2>/dev/null | tr -d '\r' || true)"
     if [ "$dev_code" != "flame" ]; then
@@ -577,9 +691,16 @@ discover_fleet() {
       esac
     fi
 
+    if is_tcp_target "$serial"; then
+      case "$action" in
+        UPDATE_UNATTENDED|UPGRADE_GUIDED|CLEAN_INSTALL_GUIDED)
+          action="USB_REQUIRED_FOR_FLASH" ;;
+      esac
+    fi
+
     add_fleet_record "${serial}|adb:device|${os_label}|locked=${locked:-?}|gapps=${has_gapps}|${action}"
   done 3<<EOF
-$adb_list
+$ordered_lines
 EOF
 
   fb_list="$(fastboot devices 2>/dev/null | tr -d '\r' || true)"
@@ -1129,14 +1250,17 @@ EOF
 # ------------------------------------------------------------
 verify_device() {
   local s="$1"
-  local out_file="$ROOT_DIR/device_snapshot_after_${s}.txt"
+  local hw_serial safe_hw out_file
+  hw_serial="$(get_hw_serial "$s")"
+  safe_hw="$(printf "%s" "$hw_serial" | tr ':/' '__')"
+  out_file="$ROOT_DIR/device_snapshot_after_${safe_hw}.txt"
   local p=0 w=0 f=0
   vpass() { p=$((p + 1)); printf "    [PASS] %s\n" "$1"; }
   vwarn() { w=$((w + 1)); printf "    [WARN] %s\n" "$1"; }
   vfail() { f=$((f + 1)); printf "    [FAIL] %s\n" "$1"; }
 
   echo "  [$s] Post-Upgrade Verification (Read-Only):"
-  local dev_code lineage_ver android_rel android_sdk sec_patch kernel_rel slot_suffix features lshal_out svc_list user_pkgs all_pkgs bt_val nfc_val cc_enabled
+  local dev_code lineage_ver android_rel android_sdk sec_patch kernel_rel slot_suffix features lshal_out svc_list user_pkgs all_pkgs bt_val nfc_val cc_enabled wifi_ip tcp_port persist_port
   dev_code="$(adb -s "$s" shell getprop ro.product.device </dev/null 2>/dev/null | tr -d '\r')"
   lineage_ver="$(adb -s "$s" shell getprop ro.lineage.version </dev/null 2>/dev/null | tr -d '\r')"
   android_rel="$(adb -s "$s" shell getprop ro.build.version.release </dev/null 2>/dev/null | tr -d '\r')"
@@ -1212,17 +1336,24 @@ verify_device() {
   cc_enabled="$(adb -s "$s" shell dumpsys lineagehealth </dev/null 2>/dev/null | awk -F': ' '/Enabled:/ {print $2; exit}' | tr -d '\r' || true)"
   [ "$cc_enabled" = "true" ] && vpass "Charging Control active" || vwarn "Charging Control Enabled='$cc_enabled'"
 
+  wifi_ip="$(get_wifi_ip "$s")"
+  tcp_port="$(adb -s "$s" shell getprop service.adb.tcp.port </dev/null 2>/dev/null | tr -d '\r' | awk 'NF{print $1; exit}' || true)"
+  persist_port="$(adb -s "$s" shell getprop persist.adb.tcp.port </dev/null 2>/dev/null | tr -d '\r' | awk 'NF{print $1; exit}' || true)"
+  echo "    [INFO] Wi-Fi IP=${wifi_ip:-none}, service.adb.tcp.port=${tcp_port:-unset}, persist.adb.tcp.port=${persist_port:-unset}"
+
   {
     echo "=== POST-UPGRADE SNAPSHOT (READ-ONLY) ==="
     echo "Host timestamp: $(date -u '+%Y-%m-%dT%H:%M:%SZ') / local: $(date)"
-    echo "ADB serial: $s"
+    echo "ADB target: $s"
+    echo "Hardware serial: $hw_serial"
+    echo "Wi-Fi IP: ${wifi_ip:-none}"
     echo "Active slot: $slot_suffix"
     echo ""
     echo "=== UNAME ==="
     adb -s "$s" shell uname -a </dev/null | tr -d '\r'
     echo ""
     echo "=== KEY GETPROP ==="
-    adb -s "$s" shell getprop </dev/null | tr -d '\r' | grep -iE "^\[(ro\.lineage\.|ro\.build\.|ro\.bootloader|gsm\.version\.baseband|ro\.vendor\.build\.security_patch|ro\.boot\.slot_suffix|ro\.boot\.flash\.locked|ro\.com\.google\.gmsversion|ro\.product\.device)"
+    adb -s "$s" shell getprop </dev/null | tr -d '\r' | grep -iE "^\[(ro\.lineage\.|ro\.build\.|ro\.bootloader|gsm\.version\.baseband|ro\.vendor\.build\.security_patch|ro\.boot\.slot_suffix|ro\.boot\.flash\.locked|ro\.com\.google\.gmsversion|ro\.product\.device|service\.adb\.tcp\.port|persist\.adb\.tcp\.port)"
     echo ""
     echo "=== USER PACKAGES ==="
     printf "%s\n" "$user_pkgs"
@@ -1238,14 +1369,84 @@ verify_device() {
   [ "$f" -eq 0 ]
 }
 
+# ------------------------------------------------------------
+# Wireless ADB (TCP Port 5555) Setup & Host Tracking
+# ------------------------------------------------------------
+configure_wifi_adb() {
+  local s="$1" dry="$2"
+  local hw_serial wifi_ip cur_port persist_port uid_before uid_now elevated=0 persist_label
+
+  echo "  [$s] Wireless ADB Setup (TCP port $WIFI_ADB_PORT):"
+  hw_serial="$(get_hw_serial "$s")"
+  wifi_ip="$(get_wifi_ip "$s")"
+  cur_port="$(adb -s "$s" shell getprop service.adb.tcp.port </dev/null 2>/dev/null | tr -d '\r' | awk 'NF{print $1; exit}' || true)"
+  persist_port="$(adb -s "$s" shell getprop persist.adb.tcp.port </dev/null 2>/dev/null | tr -d '\r' | awk 'NF{print $1; exit}' || true)"
+
+  if [ "$dry" -eq 1 ]; then
+    echo "    [INFO]   hw_serial=$hw_serial, wlan0=${wifi_ip:-none}, service.adb.tcp.port=${cur_port:-unset}, persist.adb.tcp.port=${persist_port:-unset}"
+    if is_tcp_target "$s"; then
+      echo "    [INFO]   Already on Wi-Fi ADB; live run would update $FLEET_HOSTS_FILE (connect via USB with --try-adb-root to persist across reboots)"
+    elif [ "$TRY_ADB_ROOT" -eq 1 ]; then
+      echo "    [INFO]   Live run would set persist.adb.tcp.port=$WIFI_ADB_PORT (survives reboot), run 'adb tcpip $WIFI_ADB_PORT', and update $FLEET_HOSTS_FILE"
+    else
+      echo "    [INFO]   Live run would run 'adb tcpip $WIFI_ADB_PORT' (until reboot; pass --try-adb-root to persist across reboots) and update $FLEET_HOSTS_FILE"
+    fi
+    return 0
+  fi
+
+  if ! is_tcp_target "$s"; then
+    if [ "$TRY_ADB_ROOT" -eq 1 ] && [ "$persist_port" != "$WIFI_ADB_PORT" ]; then
+      uid_before="$(adb -s "$s" shell id -u </dev/null 2>/dev/null | tr -d '\r' || true)"
+      if [ "$uid_before" != "0" ]; then
+        set +e
+        adb -s "$s" root </dev/null >/dev/null 2>&1
+        set -e
+        adb -s "$s" wait-for-device >/dev/null 2>&1 || true
+        uid_now="$(adb -s "$s" shell id -u </dev/null 2>/dev/null | tr -d '\r' || true)"
+        [ "$uid_now" = "0" ] && elevated=1
+      else
+        uid_now="0"
+      fi
+      if [ "$uid_now" = "0" ]; then
+        adb -s "$s" shell setprop persist.adb.tcp.port "$WIFI_ADB_PORT" </dev/null >/dev/null 2>&1 || true
+        persist_port="$(adb -s "$s" shell getprop persist.adb.tcp.port </dev/null 2>/dev/null | tr -d '\r' | awk 'NF{print $1; exit}' || true)"
+        if [ "$elevated" -eq 1 ]; then
+          adb -s "$s" unroot </dev/null >/dev/null 2>&1 || true
+          adb -s "$s" wait-for-device >/dev/null 2>&1 || true
+        fi
+      else
+        echo "    [INFO]   ADB root unavailable; enabling non-persistent TCP :$WIFI_ADB_PORT (enable Rooted debugging for reboot persistence)"
+      fi
+    fi
+
+    adb -s "$s" tcpip "$WIFI_ADB_PORT" </dev/null >/dev/null || true
+  fi
+
+  persist_label="until next reboot; pass --try-adb-root to persist"
+  [ "$persist_port" = "$WIFI_ADB_PORT" ] && persist_label="persists across reboots"
+
+  if [ -n "$wifi_ip" ]; then
+    upsert_host_entry "$FLEET_HOSTS_FILE" "$hw_serial" "$wifi_ip" "$WIFI_ADB_PORT" "flame"
+    echo "    [SET]    Wireless ADB active at ${wifi_ip}:${WIFI_ADB_PORT} (${persist_label})"
+    echo "    [SAVE]   Updated $FLEET_HOSTS_FILE ($hw_serial -> ${wifi_ip}:${WIFI_ADB_PORT})"
+  else
+    echo "    [WARN]   TCP :${WIFI_ADB_PORT} enabled (${persist_label}), but wlan0 has no IPv4 address (connect Wi-Fi)"
+  fi
+}
+
 post_boot_configure() {
   local s="$1"
+  local verify_rc=0
   [ "$SKIP_APPS" -eq 0 ] && install_apps "$s" 0
   [ "$SKIP_QUIET_UI" -eq 0 ] && configure_quiet_ui "$s" 0
   [ "$SKIP_BATTERY" -eq 0 ] && configure_battery "$s" 0
   if [ "$SKIP_VERIFY" -eq 0 ]; then
-    verify_device "$s"
+    verify_device "$s" || verify_rc=1
   fi
+  if [ "$ENABLE_WIFI_ADB" -eq 1 ]; then
+    configure_wifi_adb "$s" 0
+  fi
+  return "$verify_rc"
 }
 
 # ------------------------------------------------------------
@@ -1331,6 +1532,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     [ "$SKIP_APPS" -eq 0 ] && install_apps "$s" 1
     [ "$SKIP_QUIET_UI" -eq 0 ] && configure_quiet_ui "$s" 1
     [ "$SKIP_BATTERY" -eq 0 ] && configure_battery "$s" 1
+    [ "$ENABLE_WIFI_ADB" -eq 1 ] && configure_wifi_adb "$s" 1
   done 3<<EOF
 $FLEET_RECORDS
 EOF
@@ -1539,6 +1741,9 @@ while IFS='|' read -r s m o l g a <&3; do
     CLEAN_REQUIRED_GAPPS_REMOVAL)
       echo "  [$s] SKIPPED: Has MindTheGapps installed; --no-gapps cannot dirty-remove GApps (omit --no-gapps or pass --clean-install)."
       record_result "$s" "$a" "SKIPPED" "Clean wipe required to remove GApps" ;;
+    USB_REQUIRED_FOR_FLASH)
+      echo "  [$s] SKIPPED: Connected over Wi-Fi only; plug in a USB cable to flash/sideload OS ($o -> 24.0)."
+      record_result "$s" "$a" "SKIPPED" "USB required for OS flash" ;;
   esac
 done 3<<EOF
 $FLEET_RECORDS
@@ -1556,5 +1761,12 @@ while IFS='|' read -r s act res detail <&3; do
 done 3<<EOF
 $RESULTS
 EOF
+
+if [ "$ENABLE_WIFI_ADB" -eq 1 ] && [ -f "$FLEET_HOSTS_FILE" ]; then
+  echo ""
+  echo "Wireless ADB hosts saved in: $FLEET_HOSTS_FILE"
+  echo "After unplugging USB cables, reconnect wirelessly with:"
+  echo "  ../android_recorder/tools/connect_fleet.sh"
+fi
 
 [ "$ANY_FAILED" -eq 0 ]

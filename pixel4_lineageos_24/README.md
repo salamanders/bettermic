@@ -29,7 +29,7 @@ No terminal `Enter` presses are needed during Recovery — `provision_pixel4s.sh
 3. **Install apps, permissions & Doze whitelist:** Installs any `--apk <path>` flags, `apks/*.apk`, and auto-detected `../android_recorder/app/build/outputs/apk/{release/*.apk,debug/app-debug.apk}`, grants `RECORD_AUDIO`/`CAMERA`/`POST_NOTIFICATIONS`/`ACCESS_LOCAL_NETWORK`, and adds `com.bettermic.recorder` to the Doze whitelist.
 4. **Silence & debloat:** Disables all 25 vibration/haptic/UI sound/LED/heads-up/auto-rotate settings, mutes speaker streams 1..5 (`--keep-volumes` to skip), enables DND Total Silence (`--keep-dnd-off` to skip), blocks keyboard `VIBRATE` via AppOps, and disables background bloat for user 0 (`com.google.android.googlequicksearchbox` [removes `-1` screen], `okgoogle`/`xgoogle` hotword listeners, Digital Wellbeing, Android Auto, Feedback, Print Spooler/BIPS — `--keep-bloat` to keep).
 5. **Optimize battery & AMOLED:** Night mode + Pure black (`#000000`) overlay, 100% wallpaper dim + auto-generated `pure_black_1080x2280.png`, 60 Hz cap, 60s timeout, AOD/wake/Soli/scanning off, NFC off (`cmd nfc disable-nfc persist`), **Bluetooth OFF** (`--keep-bluetooth` to preserve), **Location OFF** (`--keep-location` to preserve), cellular modem off via Airplane mode when no SIM (Wi-Fi kept on), and 90% Charging Control.
-6. **Verify:** Confirms Android 17, security patch, kernel `4.14.*`, 3D Face Unlock, BT Audio AIDL HAL, MindTheGapps, Doze whitelist, Bluetooth/NFC off, and Charging Control, saving `device_snapshot_after_<serial>.txt`.
+6. **Verify & enable Wireless ADB (port 5555):** Confirms Android 17, security patch, kernel `4.14.*`, 3D Face Unlock, BT Audio AIDL HAL, MindTheGapps, Doze whitelist, Bluetooth/NFC off, and Charging Control, saving `device_snapshot_after_<hw_serial>.txt`. As the final step, enables Wireless ADB on TCP port `5555` (setting `persist.adb.tcp.port=5555` for reboot persistence when `--try-adb-root` is passed) and saves each phone's serial and Wi-Fi IP to `../android_recorder/tools/fleet_hosts.txt` so you can unplug USB cables and reconnect with `../android_recorder/tools/connect_fleet.sh`. Duplicate USB + Wi-Fi ADB handles are automatically deduplicated by hardware serial, and OS flashing stays guarded to USB-only.
 
 ## Useful Flags
 
@@ -47,8 +47,10 @@ No terminal `Enter` presses are needed during Recovery — `provision_pixel4s.sh
 ./provision_pixel4s.sh --keep-bloat             # Keep Google Search/-1/Wellbeing/etc.
 ./provision_pixel4s.sh --keep-dnd-off           # Do not enable Do Not Disturb
 ./provision_pixel4s.sh --keep-volumes           # Do not mute speaker volumes
-./provision_pixel4s.sh --try-adb-root           # Also patch AOSP Keyboard sound_on via adb root
-./provision_pixel4s.sh -s <serial>              # Target one specific serial
+./provision_pixel4s.sh --try-adb-root           # Patch keyboard sound_on + persist port 5555 across reboots
+./provision_pixel4s.sh --no-wifi-adb            # Skip enabling Wireless ADB on port 5555
+./provision_pixel4s.sh --wifi-port 5555         # Custom Wireless ADB TCP port (default: 5555)
+./provision_pixel4s.sh -s <serial>              # Target one specific serial or IP:port
 ```
 
 > **Tracked files:** `.gitignore`, `CHECKSUMS.sha256`, `README.md`, and `provision_pixel4s.sh`. Binaries (`files/`), drop-in APKs (`apks/`), backups (`backups/`), and device snapshots (`device_snapshot_*.txt`) are gitignored.

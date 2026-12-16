@@ -23,11 +23,19 @@ The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## Prep & Deploy Across All Pixel 4 Phones
 
-Plug phones into a USB hub and run:
+Plug phones into a USB hub once and run:
 ```bash
 ./tools/deploy_fleet.sh --dedicated app/build/outputs/apk/debug/app-debug.apk
 ```
-This installs the APK with permissions granted, disables Pixel 4's battery-hungry **Soli 60 GHz radar**, **Screen Attention** (front-cam eye polling), Always-On Display, 90 Hz refresh rate, hidden Wi-Fi/Bluetooth scanning, GPS, NFC, and "Hey Google" hotword listening, and sets 15-second screen sleep (so the display and touch digitizer shut completely off during capture). Passing `--dedicated` also disables Pixel's always-on **Now Playing** song recognizer and turns on Android Battery Saver (BetterMic stays whitelisted in ForegroundService).
+This installs the APK with permissions granted, disables Pixel 4's battery-hungry **Soli 60 GHz radar**, **Screen Attention** (front-cam eye polling), Always-On Display, 90 Hz refresh rate, hidden Wi-Fi/Bluetooth scanning, GPS, NFC, and "Hey Google" hotword listening, sets 15-second screen sleep, enables **Wireless ADB on TCP port 5555**, and saves each phone's serial and Wi-Fi IP to gitignored `tools/fleet_hosts.txt`. Passing `--dedicated` also disables Pixel's always-on **Now Playing** song recognizer and turns on Android Battery Saver (BetterMic stays whitelisted in ForegroundService). Pass `--try-adb-root` (with LineageOS Rooted Debugging enabled) to also set `persist.adb.tcp.port=5555` so Wireless ADB survives phone reboots, or `--no-wifi-adb` to skip TCP mode.
+
+Once you unplug USB cables and spread the phones around the room (on wall chargers or battery), manage and redeploy over Wi-Fi:
+```bash
+./tools/connect_fleet.sh                    # Reconnect all saved phones over Wi-Fi & show status
+./tools/deploy_fleet.sh --connect           # Reconnect + push a fresh APK wirelessly in parallel
+./tools/connect_fleet.sh --status           # Check deduplicated USB/Wi-Fi links, battery, and IPs
+./tools/connect_fleet.sh --from-usb         # Just enable port 5555 & refresh IPs from USB
+```
 
 ## Receive Files Over Home Wi-Fi
 

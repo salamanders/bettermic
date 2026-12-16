@@ -13,3 +13,4 @@ captures/
 .DS_Store
 tools/uploads/
 tools/upload_config.json
+tools/fleet_hosts.txt
