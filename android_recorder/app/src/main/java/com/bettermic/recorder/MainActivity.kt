@@ -67,6 +67,7 @@ class MainActivity : Activity() {
     private var previewActive = false
 
     private var pendingStartAfterPermissions = false
+    private var pendingSessionId: String? = null
     private var chunkDurationMs = DEFAULT_CHUNK_DURATION_MS
 
     private val hideBlackoutControlsRunnable = Runnable {
@@ -84,6 +85,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyWakeFlagsForRemoteIntent(intent)
         setContentView(R.layout.activity_main)
 
         setupPanel = findViewById(R.id.setupPanel)
@@ -102,12 +104,15 @@ class MainActivity : Activity() {
         chunkDurationMs = readChunkDurationOverride(intent)
         setupControls()
         refreshHeader()
+        handleRemoteIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         chunkDurationMs = readChunkDurationOverride(intent)
+        applyWakeFlagsForRemoteIntent(intent)
+        handleRemoteIntent(intent)
     }
 
     override fun onStart() {
@@ -206,27 +211,12 @@ class MainActivity : Activity() {
         }
 
         btnStartRecording.setOnClickListener {
-            val needed = buildList {
-                if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                    add(Manifest.permission.RECORD_AUDIO)
-                }
-                if (chkStageVideo.isChecked && !hasPermission(Manifest.permission.CAMERA)) {
-                    add(Manifest.permission.CAMERA)
-                }
-                if (!hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
-                    add(Manifest.permission.POST_NOTIFICATIONS)
-                }
-            }
-            if (needed.isNotEmpty()) {
-                pendingStartAfterPermissions = true
-                requestPermissions(needed.toTypedArray(), REQ_PERMISSIONS)
-            } else {
-                beginRecording()
-            }
+            pendingSessionId = null
+            requestStartRecording()
         }
 
         btnSyncNow.setOnClickListener {
-            UploadJobService.scheduleWifiUpload(this)
+            UploadJobService.triggerImmediateUpload(this)
             Toast.makeText(this, R.string.toast_upload_queued, Toast.LENGTH_SHORT).show()
             refreshHeader()
         }
@@ -282,13 +272,91 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun requestStartRecording() {
+        val needed = buildList {
+            if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (chkStageVideo.isChecked && !hasPermission(Manifest.permission.CAMERA)) {
+                add(Manifest.permission.CAMERA)
+            }
+            if (!hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (needed.isNotEmpty()) {
+            pendingStartAfterPermissions = true
+            requestPermissions(needed.toTypedArray(), REQ_PERMISSIONS)
+        } else {
+            beginRecording()
+        }
+    }
+
+    private fun applyWakeFlagsForRemoteIntent(intent: Intent?) {
+        if (RemoteControl.parseAction(intent?.getStringExtra(RemoteControl.EXTRA_ACTION)) != null) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
+    }
+
+    private fun handleRemoteIntent(intent: Intent?) {
+        if (intent == null) return
+        val dropboxOverride = intent.getStringExtra(RemoteControl.EXTRA_DROPBOX_URL)?.trim()
+        if (!dropboxOverride.isNullOrEmpty()) {
+            LanDropboxDiscovery.saveLastDropboxUrl(this, dropboxOverride)
+            intent.removeExtra(RemoteControl.EXTRA_DROPBOX_URL)
+        }
+
+        val action = RemoteControl.parseAction(intent.getStringExtra(RemoteControl.EXTRA_ACTION))
+            ?: return
+        intent.removeExtra(RemoteControl.EXTRA_ACTION)
+        Log.i(TAG, "Handling remote control action: $action")
+
+        when (action) {
+            RemoteAction.START -> {
+                val recordVideo = readOptionalBooleanExtra(intent, RemoteControl.EXTRA_RECORD_VIDEO)
+                if (recordVideo != null) {
+                    chkStageVideo.isChecked = recordVideo
+                }
+                pendingSessionId =
+                    RemoteControl.sanitizeSessionId(intent.getStringExtra(RemoteControl.EXTRA_SESSION_ID))
+                requestStartRecording()
+            }
+
+            RemoteAction.STOP -> {
+                pendingStartAfterPermissions = false
+                pendingSessionId = null
+                stopRecording()
+            }
+
+            RemoteAction.SYNC_NOW -> {
+                UploadJobService.triggerImmediateUpload(this)
+                refreshHeader()
+            }
+        }
+    }
+
+    private fun readOptionalBooleanExtra(intent: Intent, key: String): Boolean? {
+        if (!intent.hasExtra(key)) return null
+        val asString = intent.getStringExtra(key)
+        if (asString != null) {
+            return RemoteControl.parseBooleanValue(asString)
+        }
+        return intent.getBooleanExtra(key, false)
+    }
+
     private fun beginRecording() {
         val wantVideo = chkStageVideo.isChecked && hasPermission(Manifest.permission.CAMERA)
+        val requestedSessionId = pendingSessionId
+        pendingSessionId = null
         stopPreview()
         val intent = Intent(this, RecorderForegroundService::class.java).apply {
             action = RecorderForegroundService.ACTION_START
             putExtra(RecorderForegroundService.EXTRA_RECORD_VIDEO, wantVideo)
             putExtra(RecorderForegroundService.EXTRA_CHUNK_DURATION_MS, chunkDurationMs)
+            if (requestedSessionId != null) {
+                putExtra(RecorderForegroundService.EXTRA_SESSION_ID, requestedSessionId)
+            }
         }
         startForegroundService(intent)
     }
@@ -320,6 +388,7 @@ class MainActivity : Activity() {
         blackoutOverlay.visibility = View.GONE
         setupPanel.visibility = View.VISIBLE
         setShowWhenLocked(false)
+        setTurnScreenOn(false)
         setWindowBrightness(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
         setImmersiveMode(false)
     }

@@ -44,3 +44,22 @@ python3 tools/dropbox_server.py --out ./uploads
 ```
 
 Drop the phones on a USB charger, turn Airplane Mode off, and open `http://localhost:47821/` to watch all phones auto-discover the server and check in with SHA-256 verified uploads.
+
+## Remote Control Over ADB (Shared Session ID)
+
+Trigger start, stop, or immediate upload across wireless or USB phones (screen wakes automatically when Screen Lock is `None`):
+
+```bash
+# Start recording under one shared session_id (with optional 4 fps front video and dropbox URL)
+adb -s <target> shell am start -n com.bettermic.recorder/.MainActivity \
+  --es action start --ez record_video true --es session_id 20261217_190000_lr4m \
+  --es dropbox_url http://<desktop-ip>:47821
+
+# Stop recording (auto-uploads immediately when Airplane Mode is off)
+adb -s <target> shell am start -n com.bettermic.recorder/.MainActivity --es action stop
+
+# Force immediate Wi-Fi upload now
+adb -s <target> shell am start -n com.bettermic.recorder/.MainActivity --es action sync_now
+```
+
+To drive all Pixel 4 phones and Raspberry Pi webcam nodes together from the desktop, use `../fleet_capture.py` (`status`, `capture`, `start`, `stop`, `sync`, `gate0`).

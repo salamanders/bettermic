@@ -76,7 +76,8 @@ class RecorderForegroundService : Service() {
                 val chunkMs =
                     intent.getLongExtra(EXTRA_CHUNK_DURATION_MS, DEFAULT_CHUNK_DURATION_MS)
                         .let { if (it > 0L) it else DEFAULT_CHUNK_DURATION_MS }
-                startRecordingSession(enableVideo, chunkMs)
+                val requestedSessionId = intent.getStringExtra(EXTRA_SESSION_ID)
+                startRecordingSession(enableVideo, chunkMs, requestedSessionId)
             }
 
             ACTION_STOP -> {
@@ -87,7 +88,11 @@ class RecorderForegroundService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startRecordingSession(enableVideo: Boolean, chunkDurationMs: Long) {
+    private fun startRecordingSession(
+        enableVideo: Boolean,
+        chunkDurationMs: Long,
+        requestedSessionId: String? = null
+    ) {
         if (currentState.isRecording) return
         ensureNotificationChannel()
 
@@ -109,8 +114,9 @@ class RecorderForegroundService : Service() {
 
         val phoneId = LanDropboxDiscovery.phoneId(this)
         val stamp = LocalDateTime.now().format(SESSION_STAMP_FMT)
-        val sessionId = "${stamp}_$phoneId"
+        val sessionId = RemoteControl.resolveSessionId(requestedSessionId, phoneId, stamp)
         val sessionDir = File(UploadJobService.sessionsDir(this), sessionId).apply { mkdirs() }
+        File(sessionDir, UploadJobService.UPLOADED_MARKER).delete()
         File(sessionDir, UploadJobService.RECORDING_MARKER).writeText("active\n")
         activeSessionDir = sessionDir
 
@@ -188,7 +194,11 @@ class RecorderForegroundService : Service() {
         publishState(RecordingState(isRecording = false))
         stopForeground(STOP_FOREGROUND_REMOVE)
 
-        UploadJobService.scheduleWifiUpload(this)
+        if (isAirplaneModeOn()) {
+            UploadJobService.scheduleWifiUpload(this)
+        } else {
+            UploadJobService.triggerImmediateUpload(this)
+        }
     }
 
     override fun onDestroy() {
@@ -237,6 +247,7 @@ class RecorderForegroundService : Service() {
         const val ACTION_STOP = "com.bettermic.recorder.ACTION_STOP"
         const val EXTRA_RECORD_VIDEO = "record_video"
         const val EXTRA_CHUNK_DURATION_MS = "chunk_duration_ms"
+        const val EXTRA_SESSION_ID = "session_id"
         private const val CHANNEL_ID = "bettermic_recording"
         private const val NOTIF_ID = 4041
         private val SESSION_STAMP_FMT = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.US)
