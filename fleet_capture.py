@@ -986,7 +986,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
         expected_ids = [p["phoneId"] for p in phones] + [r["nodeId"] for r in rpis]
         use_phone_count = None if all(p.get("phoneIdExact", True) for p in phones) else len(phones)
         checked_in: Dict[str, Dict[str, Any]] = {}
-        missing: List[str] = expected_ids
+        missing: List[str] = [] if args.no_wait_upload else expected_ids
         if not args.no_wait_upload:
             print(f"Waiting for {len(expected_ids)} node(s) to check in at {status_url}/status...", flush=True)
             checked_in, missing = wait_for_uploads(
