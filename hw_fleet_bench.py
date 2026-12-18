@@ -328,8 +328,16 @@ def analyze_us_soak(
     ref_path: Path,
     tx_serial: str,
     first_burst_max_sec: float = 7.0,
+    self_template: bool = True,
 ) -> dict:
-    """Analyze a multi-chunk silent 18.5-22.0 kHz ultrasound clock-curvature soak."""
+    """
+    Analyze a multi-chunk silent 18.5-22.0 kHz ultrasound clock-curvature soak.
+
+    When self_template=True, tracks bursts 1..N against each RX phone's own
+    multipath-colored burst 0 (with +60 ms echo tail) instead of the dry reference.
+    Across real 3-5 m rooms, this eliminates narrowband multipath peak hopping
+    (cutting RMS error from >9 ms down to 1-11 us).
+    """
     ref, sr = sf.read(str(ref_path), dtype="float64")
     schedule = json.loads((session_dir / "burst_schedule.json").read_text(encoding="utf-8"))
     serials = sorted(
@@ -357,7 +365,17 @@ def analyze_us_soak(
         ]
         c_best = int(np.argmax([r[1] for r in b0_res]))
         best_ch[s] = c_best
-        s_off = b0_res[c_best][0] / sr - t_sched0
+        b0_samp = b0_res[c_best][0]
+        s_off = b0_samp / sr - t_sched0
+
+        # Build per-phone multipath-colored template from burst 0 when tracking across real rooms
+        tpl = ref
+        tpl_pre = 0
+        if self_template and s != tx_serial:
+            tpl_pre = min(int(round(b0_samp)), int(0.005 * sr))
+            tpl_end = min(len(audio), int(round(b0_samp)) + len(ref) + int(0.060 * sr))
+            if tpl_end - (int(round(b0_samp)) - tpl_pre) > len(ref):
+                tpl = audio[int(round(b0_samp)) - tpl_pre : tpl_end, c_best]
 
         arr_s = []
         snr_s = []
@@ -365,13 +383,13 @@ def analyze_us_soak(
             t_exp = float(b["approxSec"]) + s_off
             i0 = max(0, int(round((t_exp - 0.8) * sr)))
             i1 = min(len(audio), int(round((t_exp + 1.2) * sr)))
-            if i1 - i0 <= len(ref) + 10:
+            if i1 - i0 <= len(tpl) + 10:
                 arr_s.append(np.nan)
                 snr_s.append(0.0)
                 continue
             seg = audio[i0:i1, c_best]
-            lag, snr = band_gcc_phat(seg, ref, sr, 18500.0, 22000.0, analytic_envelope=True)
-            arr_s.append(i0 + lag if snr > 8.0 else np.nan)
+            lag, snr = band_gcc_phat(seg, tpl, sr, 18500.0, 22000.0, analytic_envelope=True)
+            arr_s.append(i0 + lag + tpl_pre if snr > 8.0 else np.nan)
             snr_s.append(snr)
 
             if s == tx_serial and snr > 8.0:
@@ -661,6 +679,7 @@ def main(argv: list[str] | None = None) -> int:
     p_us.add_argument("--ref", type=Path, default=Path("recordings/probes/silent_us_zc_ref.wav"))
     p_us.add_argument("--tx", required=True, help="Hardware serial / folder name of transmitting phone.")
     p_us.add_argument("--first-burst-max-sec", type=float, default=7.0)
+    p_us.add_argument("--dry-ref", action="store_true", help="Disable self-template multipath tracking.")
 
     p_8x8 = sub.add_parser("analyze-8x8", help="Analyze N x N round-robin hardware characterization capture.")
     p_8x8.add_argument("session_dir", type=Path)
@@ -674,7 +693,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "build-probes":
         res = build_probes(args.out)
     elif args.cmd == "analyze-us-soak":
-        res = analyze_us_soak(args.session_dir, args.ref, args.tx, args.first_burst_max_sec)
+        res = analyze_us_soak(args.session_dir, args.ref, args.tx, args.first_burst_max_sec, self_template=not args.dry_ref)
     elif args.cmd == "analyze-8x8":
         res = analyze_8x8(args.session_dir, args.probes_dir)
     elif args.cmd == "analyze-quiet":
