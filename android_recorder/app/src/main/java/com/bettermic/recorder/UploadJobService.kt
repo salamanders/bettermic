@@ -7,6 +7,7 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import android.os.Build
+import android.os.PowerManager
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -129,32 +130,46 @@ class UploadJobService : JobService() {
             val pendingDirs = listPendingSessionDirs(sessionsDir(context))
             if (pendingDirs.isEmpty()) return false
 
-            val dropboxUrl = LanDropboxDiscovery.findDropboxUrl(context, cancelled)
-            if (dropboxUrl == null) {
-                Log.i(
-                    TAG,
-                    "No BetterMic LAN dropbox found on port ${LanDropboxDiscovery.DEFAULT_PORT}; will retry."
-                )
-                return true
-            }
-            val phoneId = LanDropboxDiscovery.phoneId(context)
+            val pm = context.getSystemService(PowerManager::class.java)
+            val wakeLock = runCatching {
+                pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BetterMic:UploadWakeLock")?.apply {
+                    setReferenceCounted(false)
+                    acquire(30 * 60 * 1000L)
+                }
+            }.getOrNull()
 
-            var anyFailed = false
-            for (sessionDir in pendingDirs) {
-                if (cancelled.get()) return true
-                try {
-                    uploadSession(context, sessionDir, dropboxUrl, phoneId, cancelled)
-                    File(sessionDir, RECORDING_MARKER).delete()
-                    File(sessionDir, UPLOADED_MARKER).writeText("${System.currentTimeMillis()}\n")
-                    Log.i(TAG, "Uploaded session ${sessionDir.name} successfully")
-                } catch (_: InterruptedException) {
+            try {
+                val dropboxUrl = LanDropboxDiscovery.findDropboxUrl(context, cancelled)
+                if (dropboxUrl == null) {
+                    Log.i(
+                        TAG,
+                        "No BetterMic LAN dropbox found on port ${LanDropboxDiscovery.DEFAULT_PORT}; will retry."
+                    )
                     return true
-                } catch (err: Exception) {
-                    Log.w(TAG, "Upload failed for ${sessionDir.name}", err)
-                    anyFailed = true
+                }
+                val phoneId = LanDropboxDiscovery.phoneId(context)
+
+                var anyFailed = false
+                for (sessionDir in pendingDirs) {
+                    if (cancelled.get()) return true
+                    try {
+                        uploadSession(context, sessionDir, dropboxUrl, phoneId, cancelled)
+                        File(sessionDir, RECORDING_MARKER).delete()
+                        File(sessionDir, UPLOADED_MARKER).writeText("${System.currentTimeMillis()}\n")
+                        Log.i(TAG, "Uploaded session ${sessionDir.name} successfully")
+                    } catch (_: InterruptedException) {
+                        return true
+                    } catch (err: Exception) {
+                        Log.w(TAG, "Upload failed for ${sessionDir.name}", err)
+                        anyFailed = true
+                    }
+                }
+                return anyFailed
+            } finally {
+                runCatching {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
                 }
             }
-            return anyFailed
         }
 
         private fun uploadSession(
