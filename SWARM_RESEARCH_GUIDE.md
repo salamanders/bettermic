@@ -1,8 +1,8 @@
-# BetterMic 18-Mic Research & Coordination Guide (`6× Pixel 4` + `GTX 1080 Ti`)
+# BetterMic Swarm Research & Coordination Guide (`Pixel 4 Fleet` + `GTX 1080 Ti`)
 
 > **Purpose:** Shared technical playbook and coordination contract for **Laptop Agents (Android fleet control, Calibration Wand, capture ops)** and **Desktop Agents (GTX 1080 Ti GPU, physics solvers, custom CUDA kernels, overnight evolution)**.
 >
-> **Relationship to `PROJECT_STATE.md`:** `PROJECT_STATE.md` Section 1 holds the committed baseline plan. This guide defines the **active R&D testbed** for turning 6 working LineageOS Pixel 4 phones (18 raw microphones + 6 wide cameras + 6 speakers + 6 IMUs) plus an offline GTX 1080 Ti into real acoustic "Zoom and Enhance."
+> **Relationship to `PROJECT_STATE.md`:** `PROJECT_STATE.md` Section 1 holds the committed baseline plan. This guide defines the **active R&D testbed** for turning a variable fleet of LineageOS Pixel 4 phones (3 raw microphones + front wide camera + speaker + IMU per phone) plus an offline GTX 1080 Ti into real acoustic "Zoom and Enhance."
 
 ---
 
