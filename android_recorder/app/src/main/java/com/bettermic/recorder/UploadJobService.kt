@@ -87,7 +87,9 @@ class UploadJobService : JobService() {
         }
 
         fun scheduleWifiUpload(context: Context) {
+            if (uploadRunning.get()) return
             val scheduler = context.getSystemService(JobScheduler::class.java)
+            if (scheduler.getPendingJob(JOB_ID) != null) return
             val job = JobInfo.Builder(JOB_ID, ComponentName(context, UploadJobService::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
                 .setBackoffCriteria(30_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
@@ -98,23 +100,27 @@ class UploadJobService : JobService() {
 
         /**
          * Immediately kicks off a background upload pass in-process (bypassing JobScheduler Doze
-         * latency) while also scheduling the persisted JobScheduler job for retry resilience.
+         * latency) without cancelling any in-flight JobScheduler upload. Schedules the persisted
+         * JobScheduler job only if the immediate pass fails and needs retry.
          */
         fun triggerImmediateUpload(context: Context) {
             val appCtx = context.applicationContext
-            scheduleWifiUpload(appCtx)
             if (!uploadRunning.compareAndSet(false, true)) {
                 rerunRequested.set(true)
                 return
             }
             thread(name = "BetterMicImmediateUpload", isDaemon = true) {
+                var needsRetry: Boolean
                 try {
                     do {
                         rerunRequested.set(false)
-                        runUploadPass(appCtx, AtomicBoolean(false))
+                        needsRetry = runUploadPass(appCtx, AtomicBoolean(false))
                     } while (rerunRequested.get())
                 } finally {
                     uploadRunning.set(false)
+                }
+                if (needsRetry) {
+                    scheduleWifiUpload(appCtx)
                 }
             }
         }

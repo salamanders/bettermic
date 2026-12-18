@@ -144,10 +144,30 @@ def _adb_wifi_ip(adb_bin: str, target: str) -> str:
     return ""
 
 
+def _adb_app_phone_id(adb_bin: str, target: str) -> str:
+    """Reads the app-scoped phoneId (SSAID) written by com.bettermic.recorder if available."""
+    cmd = (
+        "cat /sdcard/Android/data/com.bettermic.recorder/files/phone_id.txt 2>/dev/null "
+        "|| grep -h '\"phoneId\"' /sdcard/Android/data/com.bettermic.recorder/files/sessions/*/meta.json "
+        "2>/dev/null | tail -n 1"
+    )
+    line = _adb_shell_first_line(adb_bin, target, ["sh", "-c", cmd], timeout=8.0)
+    if not line:
+        return ""
+    m = re.search(r'"phoneId"\s*:\s*"([^"]+)"', line)
+    if m:
+        return m.group(1).strip()
+    if re.fullmatch(r"[a-z0-9_-]{3,32}", line):
+        return line
+    return ""
+
+
 def discover_adb_fleet(
     adb_bin: str = "adb",
     auto_connect: bool = True,
     hosts_file: Path = DEFAULT_HOSTS_FILE,
+    prefer_wifi: bool = False,
+    target_filters: Sequence[str] = (),
 ) -> List[Dict[str, Any]]:
     resolved_adb = shutil.which(adb_bin)
     if not resolved_adb:
@@ -162,13 +182,22 @@ def discover_adb_fleet(
     res = _run_cmd([resolved_adb, "devices"], timeout=10.0)
     parsed = parse_adb_devices_output(res.stdout)
     online = [tgt for tgt, state in parsed if state == "device"]
-    # Prefer USB over Wi-Fi when the same phone appears twice
-    ordered = [t for t in online if not is_tcp_target(t)] + [t for t in online if is_tcp_target(t)]
+    if prefer_wifi:
+        ordered = [t for t in online if is_tcp_target(t)] + [t for t in online if not is_tcp_target(t)]
+    else:
+        ordered = [t for t in online if not is_tcp_target(t)] + [t for t in online if is_tcp_target(t)]
 
     def inspect_target(target: str) -> Dict[str, Any]:
         hw = _adb_shell_first_line(resolved_adb, target, ["getprop", "ro.serialno"]) or target
         model = _adb_shell_first_line(resolved_adb, target, ["getprop", "ro.product.model"]) or "Pixel 4"
-        android_id = _adb_shell_first_line(resolved_adb, target, ["settings", "get", "secure", "android_id"])
+        app_pid = _adb_app_phone_id(resolved_adb, target)
+        if app_pid:
+            phone_id = app_pid
+            phone_id_exact = True
+        else:
+            android_id = _adb_shell_first_line(resolved_adb, target, ["settings", "get", "secure", "android_id"])
+            phone_id = compute_phone_id(android_id, model)
+            phone_id_exact = False
         batt = _adb_battery_pct(resolved_adb, target)
         wifi_ip = _adb_wifi_ip(resolved_adb, target)
         return {
@@ -176,7 +205,8 @@ def discover_adb_fleet(
             "hwSerial": hw,
             "link": "WIFI" if is_tcp_target(target) else "USB",
             "model": model,
-            "phoneId": compute_phone_id(android_id, model),
+            "phoneId": phone_id,
+            "phoneIdExact": phone_id_exact,
             "batteryPct": batt,
             "wifiIp": wifi_ip,
         }
@@ -188,11 +218,18 @@ def discover_adb_fleet(
             for fut in futs:
                 inspected.append(fut.result())
 
-    # Deduplicate by hardware serial preserving USB-first order
+    # Deduplicate by hardware serial preserving preferred link order
     unique: List[Dict[str, Any]] = []
     seen_hw = set()
+    wanted = {f.strip().lower() for f in target_filters if f.strip()}
     for item in inspected:
         if item["hwSerial"] in seen_hw:
+            continue
+        if wanted and not (
+            item["adbTarget"].lower() in wanted
+            or item["hwSerial"].lower() in wanted
+            or item["phoneId"].lower() in wanted
+        ):
             continue
         seen_hw.add(item["hwSerial"])
         unique.append(item)
@@ -451,10 +488,18 @@ def wait_for_uploads(
     expected_ids: Sequence[str],
     timeout_s: float = 300.0,
     poll_s: float = 2.0,
+    expected_phone_count: Optional[int] = None,
+    expected_rpi_ids: Sequence[str] = (),
 ) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
     expected = set(expected_ids)
+    expected_rpis = set(expected_rpi_ids)
+    total_expected = (
+        (expected_phone_count + len(expected_rpis))
+        if expected_phone_count is not None
+        else len(expected)
+    )
     checked_in: Dict[str, Dict[str, Any]] = {}
-    if not expected:
+    if total_expected <= 0:
         return checked_in, []
 
     deadline = time.monotonic() + max(1.0, timeout_s)
@@ -466,18 +511,37 @@ def wait_for_uploads(
                 if row.get("sessionId") != session_id:
                     continue
                 nid = str(row.get("phoneId", ""))
-                if nid in expected and nid not in checked_in:
+                if not nid or nid in checked_in:
+                    continue
+                is_rpi = row.get("nodeType") == "rpi_webcam" or nid in expected_rpis
+                accept = (
+                    (nid in expected)
+                    or (expected_phone_count is not None and not is_rpi)
+                    or (nid in expected_rpis)
+                )
+                if accept:
                     checked_in[nid] = row
                     total_mb = sum(f.get("bytes", 0) for f in row.get("files", [])) / (1024 * 1024)
                     print(
                         f"  [upload] {nid} checked in ({len(row.get('files', []))} files, {total_mb:.1f} MB) "
-                        f"[{len(checked_in)}/{len(expected)}]",
+                        f"[{len(checked_in)}/{total_expected}]",
                         flush=True,
                     )
         except Exception as exc:
             print(f"  [upload] Waiting on dropbox {endpoint}: {exc}", flush=True)
 
-        missing = sorted(expected - set(checked_in.keys()))
+        if expected_phone_count is not None:
+            phones_in = sum(
+                1
+                for k, v in checked_in.items()
+                if v.get("nodeType") != "rpi_webcam" and k not in expected_rpis
+            )
+            missing_rpis = sorted(expected_rpis - set(checked_in.keys()))
+            missing_phones = max(0, expected_phone_count - phones_in)
+            missing = ([f"<{missing_phones} phone(s)>"] if missing_phones > 0 else []) + missing_rpis
+        else:
+            missing = sorted(expected - set(checked_in.keys()))
+
         if not missing or time.monotonic() >= deadline:
             return checked_in, missing
         time.sleep(poll_s)
@@ -767,7 +831,12 @@ def run_gate0_audit(session_dir: Path) -> Dict[str, Any]:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    phones = discover_adb_fleet(auto_connect=not args.no_connect, hosts_file=Path(args.hosts))
+    phones = discover_adb_fleet(
+        auto_connect=not args.no_connect,
+        hosts_file=Path(args.hosts),
+        prefer_wifi=args.prefer_wifi,
+        target_filters=args.target,
+    )
     rpis = [] if args.no_rpi else discover_rpi_fleet(explicit_urls=args.rpi_url, auto_discover=True)
     dropbox_local = f"http://127.0.0.1:{args.dropbox_port}"
     dropbox_ok = probe_dropbox(args.dropbox_url or dropbox_local)
@@ -850,7 +919,12 @@ def _stop_and_sync_fleet(
 
 def cmd_capture(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve()
-    phones = discover_adb_fleet(auto_connect=not args.no_connect, hosts_file=Path(args.hosts))
+    phones = discover_adb_fleet(
+        auto_connect=not args.no_connect,
+        hosts_file=Path(args.hosts),
+        prefer_wifi=args.prefer_wifi,
+        target_filters=args.target,
+    )
     rpis = [] if args.no_rpi else discover_rpi_fleet(explicit_urls=args.rpi_url, auto_discover=True)
     rpis = [r for r in rpis if not str(r.get("state", "")).startswith("unreachable")]
 
@@ -904,10 +978,11 @@ def cmd_capture(args: argparse.Namespace) -> int:
         finally:
             signal.signal(signal.SIGINT, prev_sigint)
 
-        print("Stopping fleet and triggering immediate FLAC uploads...", flush=True)
-        _stop_and_sync_fleet(phones, rpis, dropbox_lan_url, force_sync=True)
+        print("Stopping fleet (phones auto-upload immediately over Wi-Fi)...", flush=True)
+        _stop_and_sync_fleet(phones, rpis, dropbox_lan_url, force_sync=False)
 
         expected_ids = [p["phoneId"] for p in phones] + [r["nodeId"] for r in rpis]
+        use_phone_count = None if all(p.get("phoneIdExact", True) for p in phones) else len(phones)
         checked_in: Dict[str, Dict[str, Any]] = {}
         missing: List[str] = expected_ids
         if not args.no_wait_upload:
@@ -917,6 +992,8 @@ def cmd_capture(args: argparse.Namespace) -> int:
                 session_id=session_id,
                 expected_ids=expected_ids,
                 timeout_s=args.upload_timeout,
+                expected_phone_count=use_phone_count,
+                expected_rpi_ids=[r["nodeId"] for r in rpis],
             )
 
         session_dir = out_dir / session_id
@@ -951,7 +1028,12 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
 def cmd_stop(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve()
-    phones = discover_adb_fleet(auto_connect=not args.no_connect, hosts_file=Path(args.hosts))
+    phones = discover_adb_fleet(
+        auto_connect=not args.no_connect,
+        hosts_file=Path(args.hosts),
+        prefer_wifi=args.prefer_wifi,
+        target_filters=args.target,
+    )
     rpis = [] if args.no_rpi else discover_rpi_fleet(explicit_urls=args.rpi_url, auto_discover=True)
     rpis = [r for r in rpis if not str(r.get("state", "")).startswith("unreachable")]
 
@@ -999,7 +1081,12 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
-    phones = discover_adb_fleet(auto_connect=not args.no_connect, hosts_file=Path(args.hosts))
+    phones = discover_adb_fleet(
+        auto_connect=not args.no_connect,
+        hosts_file=Path(args.hosts),
+        prefer_wifi=args.prefer_wifi,
+        target_filters=args.target,
+    )
     rpis = [] if args.no_rpi else discover_rpi_fleet(explicit_urls=args.rpi_url, auto_discover=True)
     rpis = [r for r in rpis if not str(r.get("state", "")).startswith("unreachable")]
     dropbox_lan_url = args.dropbox_url or f"http://{local_lan_ip()}:{args.dropbox_port}"
@@ -1034,6 +1121,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="BetterMic Desktop Fleet Capture Orchestrator")
     p.add_argument("--hosts", default=str(DEFAULT_HOSTS_FILE), help="Path to fleet_hosts.txt")
     p.add_argument("--no-connect", action="store_true", help="Skip running connect_fleet.sh first")
+    p.add_argument("--prefer-wifi", action="store_true", help="Prefer Wi-Fi ADB handles over USB when both exist")
+    p.add_argument("--target", action="append", default=[], help="Restrict to specific adbTarget, hwSerial, or phoneId (repeatable)")
     p.add_argument("--rpi-url", action="append", default=[], help="Explicit RPi agent URL (repeatable)")
     p.add_argument("--no-rpi", action="store_true", help="Skip Raspberry Pi discovery/control")
     p.add_argument("--dropbox-url", default="", help="Override dropbox URL (default: auto LAN :47821)")

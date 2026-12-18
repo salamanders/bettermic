@@ -124,6 +124,20 @@ class TestFleetCaptureHelpers(unittest.TestCase):
                 self.assertEqual(missing, [])
                 self.assertEqual(set(checked.keys()), {"pixel4-abc123", "rpi-lab"})
 
+                # Also verify count-aware fallback when app-scoped SSAID differs from shell android_id
+                checked_ssaid, missing_ssaid = fc.wait_for_uploads(
+                    status_url=status_url,
+                    session_id="20261217_test_sync",
+                    expected_ids=["pixel4-shellid", "rpi-lab"],
+                    timeout_s=5.0,
+                    poll_s=0.1,
+                    expected_phone_count=1,
+                    expected_rpi_ids=["rpi-lab"],
+                )
+                self.assertEqual(missing_ssaid, [])
+                self.assertIn("pixel4-abc123", checked_ssaid)
+                self.assertIn("rpi-lab", checked_ssaid)
+
                 manifest = fc.build_session_manifest(
                     session_id="20261217_test_sync",
                     phones=[{"phoneId": "pixel4-abc123", "hwSerial": "HW1", "adbTarget": "198.51.100.2:5555", "link": "WIFI"}],
