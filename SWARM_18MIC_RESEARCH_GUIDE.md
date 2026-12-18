@@ -251,7 +251,7 @@ Run in staged order. Do not jump to generative polish (`T9`) before `Gate 0`, `T
 5. **No Speculative Pipelines Before Real Data:** Always validate each stage directly against real 6-phone living-room captures before stacking the next stage.
 
 ### 6.1 Near-Ultrasound (`18.5–22.0 kHz`) Positioning & Silent Clock-Lock Strategy
-Bench tests across all 8 Pixel 4 phones (`56/56` cross-phone paths) proved that the `18.5–22.0 kHz` band is clean, quiet (`-97` to `-105 dBFS` floor), and completely inaudible to adults (`-0.02 dB` real-air delta in `100 Hz–16 kHz` on the transmitting phone's own mic when using a 25 ms Hann-tapered, 10th-order high-passed Zadoff-Chu burst).
+Bench and real-room tests across our Pixel 4 fleet proved that the `18.5–22.0 kHz` band is clean, quiet (`-97` to `-105 dBFS` floor), and completely inaudible to adults (`-0.02 dB` real-air delta in `100 Hz–16 kHz` on the transmitting phone's own mic when using a 25 ms Hann-tapered, 10th-order high-passed Zadoff-Chu burst). Across a real scattered room, it passed **`42/42` cross-room paths up to `8.6 m`** (`27×` median envelope peak at `5.0–8.6 m`, `70×` under `1.5 m`).
 
 * **Best uses (where ultrasound wins):**
   1. **Continuous silent mid-session clock lock (`T2`):** One phone emits a 400 ms `18.5–22.0 kHz` Zadoff-Chu burst every 5–15 seconds during a live session. Across a 3-minute 8-phone soak (9 chunk rotations per phone), this locked all 8 phones to **`0.60–2.57 µs` quadratic RMS** (`0.2–0.9 mm` air travel) and verified `0` dropped samples across 72 chunk boundaries.
@@ -265,6 +265,24 @@ Bench tests across all 8 Pixel 4 phones (`56/56` cross-phone paths) proved that 
   2. **Use the positive-frequency analytic envelope (`abs(ifft(one_sided_R))`):** A narrow `3.5 kHz` band centered at `20.25 kHz` has a `50 µs` carrier period whose adjacent real-valued peaks are ~95% as tall as the main peak. Taking `argmax(real(irfft(R)))` hops across `±50–200 µs` carrier cycles (`~55 µs` RMS). Using the analytic envelope removes cycle hopping completely and drops residual jitter to **`0.60–2.57 µs` RMS**.
 * **Safety guardrail:** Strictly restrict `18.5–22.0 kHz` active emissions to **adult-only, pet-free** lab and living-room sessions. Never emit ultrasound in school theaters or around children or pets.
 
+### 6.2 Measured Pitfalls & "Do Not Repeat" Engineering Lessons
+Keep these hard-won fixes in mind when building capture scripts, sync solvers, or beamformers:
+
+1. **Do not force a hard LCMV null below `~250 Hz` (kills human chest bass):** At `100–250 Hz`, wavelengths are `1.4–3.4 m` — wider than typical `1.4 m` actor spacing. Forcing `w^H h_B = 0` plus a `220 Hz` calibration high-pass stripped an extra **`-16 dB`** of `100–300 Hz` bass (`-11 dB -> -27.4 dB`). Use gentle Delay-and-Sum or lightly-loaded MVDR below `~250 Hz`, and start hard LCMV nulling only above `~250–300 Hz`.
+2. **Do not judge tonal warmth using Pixel 4 speakers as actors:** Even at `1 cm` close-mic distance, a Pixel 4 speaker drops `100–300 Hz` by `-11.5 dB` and boosts `4–10 kHz` by `+9 dB`. Phone speakers are great for testing separation (`SIR`, `WER`), but use real human speech or a small Bluetooth speaker when judging vocal warmth and bass capture.
+3. **Always band-limit AND phase-reference Farina RTF steering vectors:**
+   * Un-band-limited Farina inverse filtering amplifies `76 Hz / 120 Hz` room hum by `+30 dB` and scatters peaks by `±100 ms`. Always bandpass-filter the sweep deconvolution to the speaker's live band and anchor the peak search around the flat-spectrum Zadoff-Chu burst (`±40 ms`).
+   * Always phase-reference every RTF to the strongest direct-path mic (`H * conj(phase(H[:, ref_mic]))`). Leaving arbitrary room phase in `h(f)` makes `w^H h = 1` smear speech into pre-echoes (fixing this dropped Actor Bravo live-overlap WER from `90.7%` to `7.4%`!).
+4. **Never estimate crystal SRO from two independent `t0`/`t1` picks or wide neighbor-overlapping windows:**
+   * Picking `t0` and `t1` independently hops between direct paths and wall echoes (`27–66 ppm` fake drift), and wide search windows latch onto an adjacent phone's louder self-chirp (`40,000 ppm` error).
+   * Lock `t0` on the best channel strictly before the next slot, then compute exact span (`t1 - t0`) by **directly self-correlating each phone's own start burst waveform against its own end burst waveform on the same channel** (`500×–17,600×` peaks; identical room multipath cancels to `< 1 µs`).
+5. **Do not run high-tap multi-channel WPE (`K = M * taps`) on short calibration clips:** On a `2–4 s` chirp (`~180` active STFT frames), `15 mics × 10 taps = 150` parameters overfit and cancel the chirp itself. Extract steering vectors from windowed Farina IRs instead, and keep WPE `taps = 6` (`K = 90 << 2400` frames) on `20+ s` speech segments.
+6. **Add a smooth voice-dominance silence gate to dual-beam Wiener post-filters:** If Actor A finishes speaking before Actor B, a fixed `-20 dB` Wiener floor lets a faint whisper of Actor B leak through the silent tail, which ASR amplifies (adding a frame-level dominance gate cut Actor A's live-overlap WER from `34.0%` to `3.8%`).
+7. **Android 17 Wi-Fi operations checklist (Doze, accidental taps, silent playback):**
+   * **Wake before Wi-Fi `adb pull`:** Unplugged Pixel 4s enter Doze after `screen_off_timeout` (`15 s`) and stall Wi-Fi pulls. Send `input keyevent 224` during pulls (or use `dropbox_server.py`, which holds a wake lock).
+   * **Always send `stop` before `start` after mounting phones:** Accidental touchscreen taps while placing phones leave an old session recording and ignore the new shared `session_id`.
+   * **Four-part unmute for probe playback:** Android 17 `MediaPlayer` outputs silence (`AudioFlinger G db = -inf`) unless the chirping phone sets ALL FOUR: `cmd notification set_dnd off`, `cmd audio set-ringer-mode NORMAL`, `cmd media_session volume --stream 3 --set <vol>` + `cmd audio set-volume 3 <vol>`, and screen awake (`input keyevent 224` + `wm dismiss-keyguard`). Restore quiet/muted/DND/sleep on exit.
+
 ---
 
 ## 7. Shared Experiment Log (Updated by Laptop & Desktop Agents)
@@ -277,7 +295,7 @@ Commit updates to this table as each stage runs so all machines stay synchronize
 | `T1` | Optical-Acoustic Calibration Wand (Zadoff-Chu + OLED) | `TODO` | — | Build wand player + run `LR4M` | RIR SNR, 3D ToF error (cm) | Pending |
 | `T2` | VLBI Clock Spline + 6-Cam 3D Geometry | `TODO` | — | Enable 4 fps video on 2–4 phones | Clock residual (µs), mic pos error (cm) | Pending |
 | `T3` | Reverse Holography Optimal Placement | `TODO` | — | 30 s perimeter sweep | `LOPO-SDR` / `Remix-SISDR` delta vs. naive | Pending |
-| `T4` | Sub-1.5 kHz MINT + Triplet/CLEAN Dual-Band | `TODO` | — | — | `Remix-SIR`, `LOPO-SDR`, runtime | Pending |
+| `T4` | Sub-1.5 kHz MINT/LCMV + WPE + Dual-Beam Spatial Post-Filter | `PASS (stationary)` | `20261218_room_two_actor_theater` | 7 scattered Pixel 4s (2 far-side actors `1.43 m` apart, 5-phone / 15-mic array `3.2–4.9 m` away); zero speech training data | Real-air remix SIR: **`+39.7 / +36.5 dB`** (`+29.3 / +20.7 dB` pure linear); Live simultaneous-overlap Whisper WER: **`3.8% / 5.6%`** vs `111% / 102%` single mic (matches `3.8% / 3.7%` close mic) | **PASS (stationary actors)**; add sub-250 Hz MVDR bass preservation + moving-human `LR4M` test next |
 | `T5` | Per-Room 3D Neural Field / AudioGS | `TODO` | — | Include back-turned + doorway walk | Held-out RIR error %, back-turned `LOPO-SDR` | Pending |
 | `T6` | Neural Covariance Upsampling | `TODO` | — | — | Sidelobe drop (dB), `Remix-SISDR` | Pending |
 | `T7` | Passive Ambient-Noise Tomography | `PASS (bench)` | `20261218_hw_silent_us_soak_5m` | 5-min pure-quiet garage capture across 8 phones (24 mics), zero chirps | `67×–240×` cross-corr peaks (`200–4000 Hz`), `20–79 µs` per-20 s-window RMS, `40 µs` triplet closure, SRO matches active US | **PASS (bench)**; test at wide room spacing next |
