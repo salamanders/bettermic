@@ -368,11 +368,7 @@ def build_start_adb_args(
     dropbox_url: str = "",
     chunk_duration_ms: int = 0,
 ) -> List[str]:
-    cmd = [
-        adb_bin,
-        "-s",
-        target,
-        "shell",
+    am_parts = [
         "am",
         "start",
         "-n",
@@ -388,10 +384,16 @@ def build_start_adb_args(
         session_id,
     ]
     if dropbox_url:
-        cmd.extend(["--es", "dropbox_url", dropbox_url])
+        am_parts.extend(["--es", "dropbox_url", dropbox_url])
     if chunk_duration_ms > 0:
-        cmd.extend(["--el", "chunk_duration_ms", str(chunk_duration_ms)])
-    return cmd
+        am_parts.extend(["--el", "chunk_duration_ms", str(chunk_duration_ms)])
+    # Wake display before delivering intent so Android 17 grants while-in-use mic/camera FGS eligibility
+    shell_cmd = (
+        "input keyevent 224 >/dev/null 2>&1; "
+        "wm dismiss-keyguard >/dev/null 2>&1 || true; "
+        + " ".join(am_parts)
+    )
+    return [adb_bin, "-s", target, "shell", shell_cmd]
 
 
 def build_stop_adb_args(adb_bin: str, target: str) -> List[str]:

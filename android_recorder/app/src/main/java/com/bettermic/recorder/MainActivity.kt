@@ -67,6 +67,8 @@ class MainActivity : Activity() {
     private var previewActive = false
 
     private var pendingStartAfterPermissions = false
+    private var pendingRemoteStart = false
+    private var isActivityResumed = false
     private var pendingSessionId: String? = null
     private var chunkDurationMs = DEFAULT_CHUNK_DURATION_MS
 
@@ -127,13 +129,20 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         refreshHeader()
+        if (pendingRemoteStart) {
+            pendingRemoteStart = false
+            requestStartRecording()
+            return
+        }
         if (!RecorderForegroundService.currentState.isRecording && chkStageVideo.isChecked) {
             startPreviewIfReady()
         }
     }
 
     override fun onPause() {
+        isActivityResumed = false
         stopPreview()
         super.onPause()
     }
@@ -320,11 +329,16 @@ class MainActivity : Activity() {
                 }
                 pendingSessionId =
                     RemoteControl.sanitizeSessionId(intent.getStringExtra(RemoteControl.EXTRA_SESSION_ID))
-                requestStartRecording()
+                if (isActivityResumed) {
+                    requestStartRecording()
+                } else {
+                    pendingRemoteStart = true
+                }
             }
 
             RemoteAction.STOP -> {
                 pendingStartAfterPermissions = false
+                pendingRemoteStart = false
                 pendingSessionId = null
                 stopRecording()
             }

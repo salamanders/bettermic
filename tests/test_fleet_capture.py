@@ -56,17 +56,15 @@ class TestFleetCaptureHelpers(unittest.TestCase):
             dropbox_url="http://192.0.2.10:47821",
             chunk_duration_ms=60000,
         )
-        self.assertEqual(
-            cmd,
-            [
-                "adb", "-s", "192.0.2.50:5555", "shell", "am", "start",
-                "-n", "com.bettermic.recorder/.MainActivity",
-                "--es", "action", "start",
-                "--ez", "record_video", "true",
-                "--es", "session_id", "20261217_190000_lr4m",
-                "--es", "dropbox_url", "http://192.0.2.10:47821",
-                "--el", "chunk_duration_ms", "60000",
-            ],
+        self.assertEqual(cmd[:4], ["adb", "-s", "192.0.2.50:5555", "shell"])
+        self.assertIn("input keyevent 224", cmd[4])
+        self.assertIn(
+            "am start -n com.bettermic.recorder/.MainActivity "
+            "--es action start --ez record_video true "
+            "--es session_id 20261217_190000_lr4m "
+            "--es dropbox_url http://192.0.2.10:47821 "
+            "--el chunk_duration_ms 60000",
+            cmd[4],
         )
         self.assertIn("sync_now", fc.build_sync_adb_args("adb", "dev1", "http://198.51.100.2:47821"))
         self.assertIn("4042", fc.build_force_jobscheduler_args("adb", "dev1"))
