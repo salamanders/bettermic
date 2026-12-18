@@ -194,10 +194,10 @@ class RecorderForegroundService : Service() {
         publishState(RecordingState(isRecording = false))
         stopForeground(STOP_FOREGROUND_REMOVE)
 
-        if (isAirplaneModeOn()) {
-            UploadJobService.scheduleWifiUpload(this)
-        } else {
+        if (hasUnmeteredWifi()) {
             UploadJobService.triggerImmediateUpload(this)
+        } else {
+            UploadJobService.scheduleWifiUpload(this)
         }
     }
 
