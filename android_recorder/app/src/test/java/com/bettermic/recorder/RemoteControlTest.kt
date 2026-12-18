@@ -15,6 +15,8 @@ class RemoteControlTest {
         assertEquals(RemoteAction.STOP, RemoteControl.parseAction("stop"))
         assertEquals(RemoteAction.SYNC_NOW, RemoteControl.parseAction("sync_now"))
         assertEquals(RemoteAction.SYNC_NOW, RemoteControl.parseAction("SYNC"))
+        assertEquals(RemoteAction.PLAY_PROBE, RemoteControl.parseAction("play_probe"))
+        assertEquals(RemoteAction.STOP_PROBE, RemoteControl.parseAction("stop_probe"))
         assertNull(RemoteControl.parseAction(null))
         assertNull(RemoteControl.parseAction(""))
         assertNull(RemoteControl.parseAction("unknown"))

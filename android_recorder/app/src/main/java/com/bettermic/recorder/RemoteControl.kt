@@ -5,7 +5,9 @@ import java.util.Locale
 enum class RemoteAction {
     START,
     STOP,
-    SYNC_NOW
+    SYNC_NOW,
+    PLAY_PROBE,
+    STOP_PROBE
 }
 
 /**
@@ -16,6 +18,7 @@ object RemoteControl {
     const val EXTRA_RECORD_VIDEO = RecorderForegroundService.EXTRA_RECORD_VIDEO
     const val EXTRA_SESSION_ID = RecorderForegroundService.EXTRA_SESSION_ID
     const val EXTRA_DROPBOX_URL = "dropbox_url"
+    const val EXTRA_PROBE_PATH = "probe_path"
 
     private const val MAX_SESSION_ID_LEN = 96
     private val UNSAFE_SESSION_CHARS = Regex("[^a-zA-Z0-9._-]")
@@ -25,6 +28,8 @@ object RemoteControl {
             "start" -> RemoteAction.START
             "stop" -> RemoteAction.STOP
             "sync_now", "sync" -> RemoteAction.SYNC_NOW
+            "play_probe" -> RemoteAction.PLAY_PROBE
+            "stop_probe" -> RemoteAction.STOP_PROBE
             else -> null
         }
     }

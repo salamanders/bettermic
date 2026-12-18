@@ -12,6 +12,8 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -30,6 +32,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -62,6 +65,7 @@ class MainActivity : Activity() {
     private var previewSession: CameraCaptureSession? = null
     private var previewSurface: Surface? = null
     private var previewCloseLatch: CountDownLatch? = null
+    private var probePlayer: MediaPlayer? = null
 
     @Volatile
     private var previewActive = false
@@ -148,6 +152,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopProbePlayback()
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
@@ -347,7 +352,60 @@ class MainActivity : Activity() {
                 UploadJobService.triggerImmediateUpload(this)
                 refreshHeader()
             }
+
+            RemoteAction.PLAY_PROBE -> {
+                val rawPath = intent.getStringExtra(RemoteControl.EXTRA_PROBE_PATH)?.trim()
+                if (!rawPath.isNullOrEmpty()) {
+                    startProbePlayback(rawPath)
+                }
+            }
+
+            RemoteAction.STOP_PROBE -> {
+                stopProbePlayback()
+            }
         }
+    }
+
+    private fun startProbePlayback(rawPath: String) {
+        stopProbePlayback()
+        val file = if (rawPath.startsWith("/")) {
+            File(rawPath)
+        } else {
+            File(File(getExternalFilesDir(null), "probes"), rawPath)
+        }
+        if (!file.isFile) {
+            Log.w(TAG, "Probe file not found: ${file.absolutePath}")
+            return
+        }
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        runCatching {
+            MediaPlayer().apply {
+                setAudioAttributes(attrs)
+                setDataSource(file.absolutePath)
+                setOnCompletionListener { stopProbePlayback() }
+                setOnErrorListener { _, what, extra ->
+                    Log.w(TAG, "Probe playback error what=$what extra=$extra")
+                    stopProbePlayback()
+                    true
+                }
+                prepare()
+                start()
+            }.also { probePlayer = it }
+            Log.i(TAG, "Playing probe: ${file.absolutePath}")
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to play probe ${file.absolutePath}", err)
+            stopProbePlayback()
+        }
+    }
+
+    private fun stopProbePlayback() {
+        val player = probePlayer ?: return
+        probePlayer = null
+        runCatching { if (player.isPlaying) player.stop() }
+        runCatching { player.release() }
     }
 
     private fun readOptionalBooleanExtra(intent: Intent, key: String): Boolean? {
