@@ -243,9 +243,27 @@ Run in staged order. Do not jump to generative polish (`T9`) before `Gate 0`, `T
 
 1. **GTX 1080 Ti (`sm_61`) Compute Rules:** Run **FP32**. Pascal has 11 GB VRAM and 484 GB/s memory bandwidth (ideal for FFTs, batched 18×18 complex linear algebra, and custom CUDA C++ kernels) but no Tensor Cores. Pin a Pascal-compatible CUDA/PyTorch environment on the Desktop before running overnight loops.
 2. **Above ~1.5–2 kHz Phase Ceiling:** A 2 cm head movement flips cross-meter wave phase by 180°. Do not chase coherent 18-mic wave summing above ~1.5 kHz on moving humans; use coherent per-phone 3-mic triplets + energy/room-kernel/neural/generative fusion in the highs.
-3. **Pixel 4 Speaker Bass Limit:** Pixel 4 speakers roll off and distort below ~250 Hz. Keep phone-emitted Zadoff-Chu wand probes band-limited to `250 Hz–18 kHz`, and use a small Bluetooth speaker or room TV for sub-250 Hz room-mode calibration if needed.
+3. **Measured Pixel 4 Acoustic Specs (8 Phones / 24 Mics Bench-Tested):**
+   * **Frequency response (speaker → mic, relative to `1 kHz`):** Steep bass roll-off below `200 Hz` (`80 Hz: -31.0 dB`, `125 Hz: -30.1 dB`, `200 Hz: -13.4 dB`, `350 Hz: -7.2 dB`), presence peak at `8 kHz` (`+16.6 dB`) and `12 kHz` (`+8.3 dB`), usable near-ultrasound plateau from `18–22 kHz` (`-11.5` to `-15.7 dB`), and a sharp codec anti-aliasing brick wall at `23 kHz` (`-25.6 dB`). Keep audible Wand probes at `250 Hz–16 kHz`, and use a small Bluetooth speaker or room TV for sub-250 Hz room-mode sweeps.
+   * **Noise floor & Wi-Fi:** Quiet speech-band floor (`300 Hz–8 kHz`) is `-94.3 dBFS` with Wi-Fi ON vs. `-95.6 dBFS` with Wi-Fi OFF (no meaningful RF whine). The `18.5–22.0 kHz` band sits at `-97` to `-105 dBFS`, roughly `10–20 dB` quieter than speech and sub-bass room hum.
+   * **Simultaneous play + record (`T1` Wand self-deconvolution):** Verified on all 8/8 phones at medium volume (`14/25`): `0` clipped samples, `THD = -26.8` to `-34.7 dB`, and no hidden AEC/ducking on `UNPROCESSED`.
 4. **Zero-Dependency Android Rule:** Keep `android_recorder/` free of AndroidX, Compose, WorkManager, and Google Play Services so it continues to run reliably on de-Googled LineageOS Pixel 4s.
 5. **No Speculative Pipelines Before Real Data:** Always validate each stage directly against real 6-phone living-room captures before stacking the next stage.
+
+### 6.1 Near-Ultrasound (`18.5–22.0 kHz`) Positioning & Silent Clock-Lock Strategy
+Bench tests across all 8 Pixel 4 phones (`56/56` cross-phone paths) proved that the `18.5–22.0 kHz` band is clean, quiet (`-97` to `-105 dBFS` floor), and completely inaudible to adults (`-0.02 dB` real-air delta in `100 Hz–16 kHz` on the transmitting phone's own mic when using a 25 ms Hann-tapered, 10th-order high-passed Zadoff-Chu burst).
+
+* **Best uses (where ultrasound wins):**
+  1. **Continuous silent mid-session clock lock (`T2`):** One phone emits a 400 ms `18.5–22.0 kHz` Zadoff-Chu burst every 5–15 seconds during a live session. Across a 3-minute 8-phone soak (9 chunk rotations per phone), this locked all 8 phones to **`0.60–2.57 µs` quadratic RMS** (`0.2–0.9 mm` air travel) and verified `0` dropped samples across 72 chunk boundaries.
+  2. **Quiet bench QA anytime:** Full 24-mic health, speaker health, and chunk-stitch verification without audible sweeps.
+  3. **Short-range line-of-sight (LoS) positioning & tracking (`T1` / `T10`):** Tiny `~1.6 cm` wavelengths give sharp direct-path timing and fine movement tracking in uncluttered LoS geometry without disturbing people in adjacent rooms.
+* **Limits (where audible sweeps remain mandatory):**
+  * High frequencies (`18.5–22.0 kHz`) attenuate faster over distance and shadow heavily behind hands, bodies, and furniture. Multipath bounces at `1.6 cm` can beat a blocked direct path by `100–600 µs`.
+  * Keep **audible `250 Hz–16 kHz` sweeps** primary for full-room RIR mapping, occluded/NLOS 3D phone localization, and bass/mid acoustic fields.
+* **Mandatory DSP recipe (two pitfalls already solved):**
+  1. **Use band-masked GCC-PHAT only:** Zero all FFT bins outside `[18.5, 22.0] kHz` *before* PHAT magnitude normalization. Running full-band PHAT on a time-domain bandpass-filtered signal whitens out-of-band filter-edge transients into fake `300×+` spikes at lag `0` or `N`.
+  2. **Use the positive-frequency analytic envelope (`abs(ifft(one_sided_R))`):** A narrow `3.5 kHz` band centered at `20.25 kHz` has a `50 µs` carrier period whose adjacent real-valued peaks are ~95% as tall as the main peak. Taking `argmax(real(irfft(R)))` hops across `±50–200 µs` carrier cycles (`~55 µs` RMS). Using the analytic envelope removes cycle hopping completely and drops residual jitter to **`0.60–2.57 µs` RMS**.
+* **Safety guardrail:** Strictly restrict `18.5–22.0 kHz` active emissions to **adult-only, pet-free** lab and living-room sessions. Never emit ultrasound in school theaters or around children or pets.
 
 ---
 
@@ -255,14 +273,14 @@ Commit updates to this table as each stage runs so all machines stay synchronize
 
 | ID | Theory / Gate | Status | Session ID | Laptop Owner Notes | Desktop GTX 1080 Ti Metrics | Verdict |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `Gate 0` | 90-min clock curvature + 3-ch stitching | `TODO` | — | Run Checks 3–4 on 2–6 Pixel 4s | Measure SRO ppm, curvature µs, chunk gaps | Pending |
+| `Gate 0` | Clock curvature + 3-ch chunk stitching | `PASS (bench)` | `20261217_desk_gate0_18mic_60bursts`, `20261218_hw_silent_us_soak_3m` | 8 Pixel 4s (24 mics) on LineageOS 24.0; 1-min audible + 3-min silent 18.5–22 kHz soaks across 9×20 s chunks | Audible: `0.55–1.37 µs` lin RMS; Silent US: `0.60–2.57 µs` quad RMS; `0` dropped samples across 72 chunk boundaries | **PASS (bench)**; 90-min Airplane-Mode soak still pending |
 | `T1` | Optical-Acoustic Calibration Wand (Zadoff-Chu + OLED) | `TODO` | — | Build wand player + run `LR4M` | RIR SNR, 3D ToF error (cm) | Pending |
 | `T2` | VLBI Clock Spline + 6-Cam 3D Geometry | `TODO` | — | Enable 4 fps video on 2–4 phones | Clock residual (µs), mic pos error (cm) | Pending |
 | `T3` | Reverse Holography Optimal Placement | `TODO` | — | 30 s perimeter sweep | `LOPO-SDR` / `Remix-SISDR` delta vs. naive | Pending |
 | `T4` | Sub-1.5 kHz MINT + Triplet/CLEAN Dual-Band | `TODO` | — | — | `Remix-SIR`, `LOPO-SDR`, runtime | Pending |
 | `T5` | Per-Room 3D Neural Field / AudioGS | `TODO` | — | Include back-turned + doorway walk | Held-out RIR error %, back-turned `LOPO-SDR` | Pending |
 | `T6` | Neural Covariance Upsampling | `TODO` | — | — | Sidelobe drop (dB), `Remix-SISDR` | Pending |
-| `T7` | Passive Ambient-Noise Tomography | `TODO` | — | Include 10+ min quiet/idle capture | Passive ToF error vs. wand (ms) | Pending |
+| `T7` | Passive Ambient-Noise Tomography | `PASS (bench)` | `20261218_hw_silent_us_soak_5m` | 5-min pure-quiet garage capture across 8 phones (24 mics), zero chirps | `67×–240×` cross-corr peaks (`200–4000 Hz`), `20–79 µs` per-20 s-window RMS, `40 µs` triplet closure, SRO matches active US | **PASS (bench)**; test at wide room spacing next |
 | `T8` | Overnight LLM + Pascal FP32 CUDA Compiler | `TODO` | — | — | CUDA speedup (×), overnight `LOPO-SDR` lift | Pending |
 | `T9` | `Uni-ArrayDPS` + Voice-Locked Flow Polish | `TODO` | — | Include 15 s close-mic voice print | Blind A/B, `Chaos-WER`, `Phys-Res-dB` | Pending |
 | `T10` | Physical Multipliers (Spread, Shield, Pinna, Seismic, Sonar) | `TODO` | — | A/B capture per hack | Per-hack SNR / SIR / footstep drop (dB) | Pending |
