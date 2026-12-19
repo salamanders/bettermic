@@ -4,14 +4,14 @@
 # verifies plugged-in USB webcams, and optionally installs a systemd boot service.
 #
 # Usage:
-#   ./rpi_node/setup_rpi.sh                      # Install deps, build, list USB webcams
-#   ./rpi_node/setup_rpi.sh --no-apt             # Skip apt-get install (build & check only)
-#   ./rpi_node/setup_rpi.sh --install-service    # Also install & enable bettermic-rpi-node.service
+#   ./capture/rpi_node/setup_rpi.sh                      # Install deps, build, list USB webcams
+#   ./capture/rpi_node/setup_rpi.sh --no-apt             # Skip apt-get install (build & check only)
+#   ./capture/rpi_node/setup_rpi.sh --install-service    # Also install & enable bettermic-rpi-node.service
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 DO_APT=1
 INSTALL_SERVICE=0
@@ -30,11 +30,11 @@ while [ "$#" -gt 0 ]; do
       NODE_ID="$2"; shift 2 ;;
     -h|--help)
       cat <<'EOF'
-Usage: rpi_node/setup_rpi.sh [OPTIONS]
+Usage: capture/rpi_node/setup_rpi.sh [OPTIONS]
 
 Sets up a Raspberry Pi as a BetterMic remote USB webcam capture node:
   1. Installs g++, make, libasound2-dev, alsa-utils, v4l-utils, usbutils, flac, python3.
-  2. Compiles record_session and audio_core via make.
+  2. Compiles record_session via make in capture/rpi_node/.
   3. Checks audio/video group permissions and lists all plugged-in USB cameras.
   4. Optionally installs & enables a systemd service for rpi_node_agent.py.
 
@@ -66,8 +66,8 @@ else
 fi
 
 echo ""
-echo "[2/4] Building C++17 capture binaries (record_session, audio_core)..."
-(cd "$REPO_ROOT" && make)
+echo "[2/4] Building C++17 capture binary (record_session)..."
+(cd "$SCRIPT_DIR" && make)
 
 echo ""
 echo "[3/4] Checking audio/video permissions and USB webcams..."
@@ -78,7 +78,7 @@ for grp in audio video; do
   fi
 done
 
-"$REPO_ROOT/record_session" --list-devices || true
+"$SCRIPT_DIR/record_session" --list-devices || true
 
 if [ "$INSTALL_SERVICE" -eq 1 ]; then
   echo ""
@@ -98,7 +98,7 @@ Wants=network-online.target
 Type=simple
 User=$USER
 WorkingDirectory=$REPO_ROOT
-ExecStart=/usr/bin/python3 $REPO_ROOT/rpi_node/rpi_node_agent.py $EXTRA_ARGS
+ExecStart=/usr/bin/python3 $SCRIPT_DIR/rpi_node_agent.py $EXTRA_ARGS
 Restart=always
 RestartSec=3
 
@@ -111,8 +111,8 @@ EOF
 else
   echo ""
   echo "[4/4] Ready! Start the remote node agent with:"
-  echo "  python3 $REPO_ROOT/rpi_node/rpi_node_agent.py --port $AGENT_PORT"
+  echo "  python3 $SCRIPT_DIR/rpi_node_agent.py --port $AGENT_PORT"
   echo ""
   echo "Or install it to auto-start on boot:"
-  echo "  ./rpi_node/setup_rpi.sh --no-apt --install-service"
+  echo "  ./capture/rpi_node/setup_rpi.sh --no-apt --install-service"
 fi

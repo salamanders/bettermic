@@ -12,7 +12,7 @@
 #   --no-wifi-adb        Skip enabling Wireless ADB (TCP port 5555) and saving IPs.
 #   --wifi-port <port>   Wireless ADB TCP port (default: 5555).
 #   --try-adb-root       Also set persist.adb.tcp.port via 'adb root' so port 5555 survives reboots.
-#   --hosts <path>       Fleet hosts file (default: android_recorder/tools/fleet_hosts.txt).
+#   --hosts <path>       Fleet hosts file (default: capture/android_recorder/tools/fleet_hosts.txt).
 
 set -euo pipefail
 
@@ -55,7 +55,7 @@ Options:
   --wifi-port <port>   Wireless ADB TCP port (default: 5555).
   --try-adb-root       Attempt 'adb root' (LineageOS Rooted Debugging) to set
                        persist.adb.tcp.port so Wireless ADB survives reboots.
-  --hosts <path>       Fleet hosts file (default: android_recorder/tools/fleet_hosts.txt).
+  --hosts <path>       Fleet hosts file (default: capture/android_recorder/tools/fleet_hosts.txt).
   -h, --help           Show this help message.
 EOF
       exit 0 ;;

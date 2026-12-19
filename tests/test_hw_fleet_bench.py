@@ -1,3 +1,4 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,6 +6,9 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+FLEET_DIR = Path(__file__).resolve().parent.parent / "capture" / "fleet"
+if str(FLEET_DIR) not in sys.path:
+    sys.path.insert(0, str(FLEET_DIR))
 import hw_fleet_bench as bench
 
 

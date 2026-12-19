@@ -38,8 +38,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-REPO_ROOT = Path(__file__).resolve().parent
-TOOLS_DIR = REPO_ROOT / "android_recorder" / "tools"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLS_DIR = REPO_ROOT / "capture" / "android_recorder" / "tools"
 CONNECT_SCRIPT = TOOLS_DIR / "connect_fleet.sh"
 DEFAULT_HOSTS_FILE = TOOLS_DIR / "fleet_hosts.txt"
 DEFAULT_OUT_DIR = REPO_ROOT / "recordings" / "uploads"
@@ -252,7 +252,7 @@ def discover_rpi_fleet(
 ) -> List[Dict[str, Any]]:
     nodes: Dict[str, Dict[str, Any]] = {}
     if auto_discover:
-        rpi_mod_path = REPO_ROOT / "rpi_node" / "rpi_node_agent.py"
+        rpi_mod_path = REPO_ROOT / "capture" / "rpi_node" / "rpi_node_agent.py"
         if rpi_mod_path.is_file():
             rpi_mod = _load_module("_bettermic_rpi_node", rpi_mod_path)
             for item in rpi_mod.discover_rpi_nodes(port=port, timeout=1.2):

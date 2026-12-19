@@ -24,6 +24,12 @@ import cv2
 import numpy as np
 from scipy import signal
 
+from pathlib import Path
+import sys as _sys
+
+_RPI_NODE_DIR = Path(__file__).resolve().parents[2] / "capture" / "rpi_node"
+if str(_RPI_NODE_DIR) not in _sys.path:
+    _sys.path.insert(0, str(_RPI_NODE_DIR))
 from devices import detect_playback_device, detect_webcams
 
 

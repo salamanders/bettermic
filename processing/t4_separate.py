@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +25,9 @@ import soundfile as sf
 import torch
 from scipy.signal import butter, sosfiltfilt
 
+_FLEET_DIR = Path(__file__).resolve().parent.parent / "capture" / "fleet"
+if str(_FLEET_DIR) not in sys.path:
+    sys.path.insert(0, str(_FLEET_DIR))
 import hw_fleet_bench as bench
 
 

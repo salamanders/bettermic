@@ -4,23 +4,17 @@ DEBUG_CXXFLAGS := -O1 -g -std=c++17 -Wall -Wextra -pthread -fno-omit-frame-point
 LDFLAGS := -lasound -pthread
 DEBUG_LDFLAGS := -lasound -pthread -fsanitize=address,undefined
 
-all: audio_core record_session
+all: audio_core
 
-debug: audio_core_debug record_session_debug
+debug: audio_core_debug
 
 audio_core: audio_core.cpp
-	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
-
-record_session: record_session.cpp
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
 
 audio_core_debug: audio_core.cpp
 	$(CXX) $(DEBUG_CXXFLAGS) -o $@ $< $(DEBUG_LDFLAGS)
 
-record_session_debug: record_session.cpp
-	$(CXX) $(DEBUG_CXXFLAGS) -o $@ $< $(DEBUG_LDFLAGS)
-
 clean:
-	rm -f audio_core record_session audio_core_debug record_session_debug
+	rm -f audio_core audio_core_debug
 
 .PHONY: all debug clean

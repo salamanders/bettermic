@@ -822,7 +822,8 @@ def run_client_command(target: str, action: str, args: argparse.Namespace) -> in
 
 
 def main() -> int:
-    repo_root = Path(__file__).resolve().parent.parent
+    node_dir = Path(__file__).resolve().parent
+    repo_root = node_dir.parents[1]
     parser = argparse.ArgumentParser(description="BetterMic Raspberry Pi Remote Webcam Node Agent")
     parser.add_argument("--host", default="0.0.0.0", help="Server bind address (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=DEFAULT_AGENT_PORT, help="Agent HTTP/UDP port (default: 47822)")
@@ -867,7 +868,7 @@ def main() -> int:
         return run_client_command(args.target, args.action, args)
 
     node_id = sanitize_id(args.node_id, fallback=default_node_id()) if args.node_id else default_node_id()
-    record_bin = Path(args.record_bin).resolve() if args.record_bin else (repo_root / "record_session")
+    record_bin = Path(args.record_bin).resolve() if args.record_bin else (node_dir / "record_session")
     recordings_dir = Path(args.recordings_dir).resolve() if args.recordings_dir else (repo_root / "recordings")
 
     ctrl = RpiNodeController(

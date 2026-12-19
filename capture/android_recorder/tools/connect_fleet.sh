@@ -49,7 +49,7 @@ Options:
                          so wireless ADB survives phone reboots (LineageOS Rooted Debugging).
   --include-usb          Also connect Wi-Fi target even when that phone is attached over USB.
   --port <port>          TCP port for wireless ADB (default: 5555).
-  --hosts <path>         Fleet hosts file (default: android_recorder/tools/fleet_hosts.txt).
+  --hosts <path>         Fleet hosts file (default: capture/android_recorder/tools/fleet_hosts.txt).
   -h, --help             Show this help message.
 EOF
       exit 0 ;;
