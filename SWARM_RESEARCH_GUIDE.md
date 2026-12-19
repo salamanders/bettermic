@@ -317,6 +317,10 @@ Keep these hard-won fixes in mind when building capture scripts, sync solvers, o
     * **Moving-human `LOPO` (`closeRef`, 18 distant mics):** Equal-weighted `18`-mic `WPE(6)` + sliding-window TDOA DAS hit **`SI-SDR -8.37 dB` (`0.0%` WER)** — `+3.03 dB` over median distant (`-11.40 dB`), `+3.96 dB` over best distant (`-12.33 dB`), and `+2.74 dB` over best-phone 3-mic WPE+DAS (`-11.11 dB`).
     * **Real-air `-5 dB` human + rival remix (18 aligned mics):** Facing raw `-5.0/-5.0 dB` (`WER 96.7%`) -> blind `GSC+WPE(6)` **`+8.9/+0.9 dB` (`WER 56.7%`)** -> `LCMV+WPE(6)` **`+16.7/-0.3 dB` (`WER 31.7%`)** -> `+Wiener` **`+23.4/-0.9 dB`**. Back-turned raw `-5.0/-5.0 dB` (`WER 98.2%`) -> `LCMV+WPE(6)+Wiener` **`+24.1/-0.3 dB` (`WER 35.1%`)**. (`OverIVA 6ch` hit fake `+51.4 dB` SIR with `88.5%` WER — always pair `SDR` + listening.)
     * **Real-human `T9` check:** Even mild `resemble_enhance` CFM (`lambd=0.2, tau=0.3`) hurt WER on all 3 real-voice clips (`0.0% -> 26.8%` on `LOPO`, `31.7% -> 86.7%` on `-5 dB` facing, `35.1% -> 40.4%` back-turned); `denoise()` kept `LOPO` at `0.0%` and slightly nudged `-5 dB` beams (`31.7% -> 43.3%`, `35.1% -> 36.8%`). Skip `resemble_enhance` CFM without `T9` Stage C gating.
+    * **Blind 8-pair human A/B verdict (randomized left/right, same-timestamp toggle):**
+      * **Human winners:** `18-mic WPE6+DAS` beat single distant mic; steered `LCMV+WPE6` beat blind `GSC+WPE6`; `LCMV+WPE6+Wiener` beat raw back-turned (`-5 dB`); **`T9 denoise()` won `2/2`** (both `18-mic LOPO` and `-5 dB LCMV`, even where Whisper WER rose `31.7% -> 43.3%`!).
+      * **Drop / park:** `T9 CFM 0.2/0.3` lost blind A/B to `18-mic WPE6+DAS`; blind single-mic `GSC+WPE6` **tied** raw `-5 dB` to human ears despite lower WER (`96.7% -> 56.7%`).
+      * **Next gap:** Real close-mic (`5LN`) still beat `18-mic WPE6+DAS` — focus next on closing that distant-to-close gap with real steering/tracking + `denoise()`.
 
 ---
 
