@@ -146,20 +146,26 @@ def align_fleet_clock(
     t_sync_end: float,
     sr: int = 48000,
     pre_sync_sec: float = 9.5,
+    search_pad_sec: tuple[float, float] = (1.5, 4.0),
 ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
     """
     Multipath-proof start/end self-correlated clock alignment across phones.
 
-    Locks t0 inside [t_sync_start - 1.0, t_sync_start + 1.8] on the strongest channel,
-    then correlates each phone's own start-burst waveform against its own end-burst
-    waveform on that same channel so identical room multipath cancels to <1 us.
+    Locks t0 inside [t_sync_start - pad_lo, t_sync_start + pad_hi] on the strongest
+    polarity-safe channel, then correlates each phone's own start-burst waveform
+    against its own end-burst waveform on that same channel so identical room
+    multipath cancels to <1 us.
     """
     expected_span_s = t_sync_end - t_sync_start
+    pad_lo, pad_hi = search_pad_sec
 
     def find_t0_and_span(a: np.ndarray) -> tuple[float, float]:
-        i0 = max(0, int((t_sync_start - 1.0) * sr))
-        i1 = min(len(a), int((t_sync_start + 1.8) * sr))
-        res = [bench.band_gcc_phat(a[i0:i1, c], zc_au_ref, sr, 300.0, 16000.0) for c in range(a.shape[1])]
+        i0 = max(0, int((t_sync_start - pad_lo) * sr))
+        i1 = min(len(a), int((t_sync_start + pad_hi) * sr))
+        res = [
+            bench.band_gcc_phat(a[i0:i1, c], zc_au_ref, sr, 300.0, 16000.0, use_abs=True)
+            for c in range(a.shape[1])
+        ]
         ch = int(np.argmax([r[1] for r in res]))
         t0 = i0 + res[ch][0]
         s0 = max(0, int(round(t0)) - int(2.40 * sr))
@@ -231,12 +237,10 @@ def extract_farina_rtf(
 
     zc_lags = []
     for m in range(n_m):
-        lag, snr = bench.band_gcc_phat(seg_nm[:, m], zc_au_ref, sr, 300.0, 16000.0)
+        lag, snr = bench.band_gcc_phat(seg_nm[:, m], zc_au_ref, sr, 300.0, 16000.0, use_abs=True)
         if snr > 15.0:
             zc_lags.append(lag)
-    if not zc_lags:
-        raise RuntimeError("No audible Zadoff-Chu anchor detected in calibration segment")
-    exp_sw = int(round(float(np.median(zc_lags)) - 2.30 * sr))
+    exp_sw = int(round(float(np.median(zc_lags)) - 2.30 * sr)) if zc_lags else None
 
     n_sw = len(sweep_ref)
     dur = n_sw / float(sr)
@@ -247,19 +251,28 @@ def extract_farina_rtf(
     nfft_conv = 1 << (n_len + n_sw - 1).bit_length()
     finv = np.fft.rfft(inv, n=nfft_conv)
     irs = np.zeros((n_len, n_m), dtype=np.float64)
-    pks = []
-    pk_energies = []
-    srch_lo = max(0, exp_sw - int(0.040 * sr))
-    srch_hi = min(n_len, exp_sw + int(0.040 * sr))
-
     for m in range(n_m):
         sig_bp = sosfiltfilt(sos_bp, seg_nm[:, m])
         ir = np.fft.irfft(np.fft.rfft(sig_bp, n=nfft_conv) * finv, n=nfft_conv)
-        lin = ir[n_sw - 1 : n_len + n_sw - 1]
-        irs[:, m] = lin
-        loc = int(np.argmax(np.abs(lin[srch_lo:srch_hi])))
+        irs[:, m] = ir[n_sw - 1 : n_len + n_sw - 1]
+
+    # Guard against clipped or sidelobe ZC anchors by cross-checking global Farina impulse peak.
+    if exp_sw is None:
+        srch_lo, srch_hi = 0, n_len
+    else:
+        srch_lo = max(0, exp_sw - int(0.040 * sr))
+        srch_hi = min(n_len, exp_sw + int(0.040 * sr))
+        local_pk = float(np.max(np.abs(irs[srch_lo:srch_hi, :]))) if srch_hi > srch_lo else 0.0
+        global_pk = float(np.max(np.abs(irs)))
+        if global_pk > 2.5 * local_pk:
+            srch_lo, srch_hi = 0, n_len
+
+    pks = []
+    pk_energies = []
+    for m in range(n_m):
+        loc = int(np.argmax(np.abs(irs[srch_lo:srch_hi, m])))
         pks.append(srch_lo + loc)
-        pk_energies.append(float(np.max(np.abs(lin[srch_lo:srch_hi]))))
+        pk_energies.append(float(np.max(np.abs(irs[srch_lo:srch_hi, m]))))
 
     ref_mic = int(np.argmax(pk_energies))
     pks_arr = np.array(pks)

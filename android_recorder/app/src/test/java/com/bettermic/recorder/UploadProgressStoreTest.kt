@@ -40,7 +40,7 @@ class UploadProgressStoreTest {
             root = root,
             activeSessionId = activeDir.name
         )
-        assertEquals(listOf("20261211_103000_p4", "20261211_104500_p4"), pending.map { it.name })
+        assertEquals(listOf("20261211_104500_p4", "20261211_103000_p4"), pending.map { it.name })
     }
 
     @Test

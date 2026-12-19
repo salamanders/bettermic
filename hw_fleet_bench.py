@@ -47,6 +47,7 @@ def band_gcc_phat(
     f_lo: float,
     f_hi: float,
     analytic_envelope: bool = False,
+    use_abs: bool = False,
 ) -> tuple[float, float]:
     """
     Band-masked GCC-PHAT correlation against a known reference waveform.
@@ -81,6 +82,8 @@ def band_gcc_phat(
         cc = np.fft.irfft(R, n=n)
 
     valid = cc[: max(1, len(seg) - len(ref) + 1)]
+    if use_abs and not analytic_envelope:
+        valid = np.abs(valid)
     idx = int(np.argmax(valid))
     denom = float(np.median(np.abs(valid))) + 1e-12
     snr = float(valid[idx] / denom)

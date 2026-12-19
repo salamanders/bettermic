@@ -83,7 +83,8 @@ class UploadJobService : JobService() {
                             dir.name != activeSessionId &&
                             UploadProgressStore.hasAnyAudioFile(dir)
                 }
-                ?.sortedBy { it.name }
+                // Upload newest sessions first so fresh test captures are never stuck behind old queues.
+                ?.sortedByDescending { it.name }
                 ?: emptyList()
         }
 

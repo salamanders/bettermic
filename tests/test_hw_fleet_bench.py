@@ -38,6 +38,18 @@ class TestHwFleetBench(unittest.TestCase):
         self.assertGreater(snr_env, 100.0)
         self.assertAlmostEqual(lag_env, float(true_lag), delta=0.1)
 
+    def test_band_gcc_phat_use_abs_catches_inverted_polarity(self):
+        sr = 48000
+        ref = bench.make_bandlimited_zc(7199, sr=sr, f_lo=300.0, f_hi=16000.0)
+        true_lag = 5432
+        rng = np.random.default_rng(7)
+        seg = rng.normal(0.0, 1e-4, sr)
+        seg[true_lag : true_lag + len(ref)] += -0.4 * ref
+        # Positive-only argmax misses the inverted true arrival; use_abs=True recovers it exactly.
+        lag_abs, snr_abs = bench.band_gcc_phat(seg, ref, sr, 300.0, 16000.0, use_abs=True)
+        self.assertGreater(snr_abs, 50.0)
+        self.assertAlmostEqual(lag_abs, float(true_lag), delta=0.2)
+
     def test_farina_deconvolve_measures_linear_and_thd(self):
         sr = 48000
         dur = 1.5
