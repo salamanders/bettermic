@@ -836,7 +836,7 @@ def main() -> int:
 
     # Client mode options
     parser.add_argument("--discover", action="store_true", help="Discover Raspberry Pi nodes on the LAN and exit")
-    parser.add_argument("--target", default="", help="Client mode: target RPi URL (e.g. http://192.168.1.50:47822)")
+    parser.add_argument("--target", default="", help="Client mode: target RPi URL (e.g. http://<rpi-ip>:47822)")
     parser.add_argument("action", nargs="?", default="", help="Client action: status|devices|health|preflight|start|stop|upload")
     parser.add_argument("--session", default="", help="Shared session ID for start/upload")
     parser.add_argument("--duration", type=int, default=240, help="Recording duration in seconds (default: 240)")

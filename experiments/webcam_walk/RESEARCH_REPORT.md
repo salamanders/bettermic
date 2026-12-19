@@ -172,7 +172,7 @@ A single front-of-house (FOH) array 10–15 m from the stage faces two insurmoun
 
 ---
 
-## 5. On-Device Hardware Verification Results ([`hw_test.py`](file:///home/benjamin/bettermic/hw_test.py))
+## 5. On-Device Hardware Verification Results ([`hw_test.py`](../realtime_pi/hw_test.py))
 
 All four hardware unknowns were empirically verified on your Raspberry Pi 3B + dual Logitech C925e setup using ambient room TV audio (no stage calibration yet):
 

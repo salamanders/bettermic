@@ -93,6 +93,7 @@ eval_outputs/
 
 # --- ML Model Weights & Cached Arrays ---
 models/
+checkpoints/
 pretrained_models/
 *.onnx
 *.tflite
